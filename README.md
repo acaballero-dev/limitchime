@@ -2,13 +2,13 @@
 
 LimitChime es un velocímetro y avisador de límites de velocidad independiente para Android. Funciona sin navegación, cuenta, publicidad, telemetría ni suscripción. Está escrito en Kotlin y Jetpack Compose; la interfaz **Grafito** mantiene el contador segmentado, con Barlow Semi Condensed para los textos.
 
-## Primera versión · 0.1.0
+## LimitChime 0.2
 
-- **Velocímetro por GPS** a pantalla completa. Pulsa **Iniciar** y concede ubicación precisa. **Finalizar** cancela la ubicación, el flotante y el sonido. Durante el trayecto Android mantiene un servicio visible en la notificación; si quieres la acción «Finalizar» también en la notificación, activa ese permiso en Ajustes.
-- **Flotante** opcional, con velocidad y señal circular para el límite. Actívalo durante un trayecto y concede el permiso de mostrar sobre otras apps. En **Ajustes → Colocar**, con el vehículo parado, arrastra para mover, usa la esquina inferior derecha para redimensionar y pulsa la marca superior para salir de edición. En modo normal no captura toques. Puede superponerse por el mecanismo estándar de Android, sin leer ni depender de Waze o Google Maps; queda pendiente la prueba en dispositivos reales, incluido HyperOS.
-- **Límites offline**: instala un paquete en **Ajustes → Importar mapa**. No lleva uno preinstalado. El GPS sigue funcionando sin paquete; el límite aparece sin confirmar y no hay aviso. Si hay dudas entre vías, falta cobertura, la señal no es fiable o el límite no se puede interpretar, tampoco se inventa uno.
-- **Avisos audibles durante el trayecto**, con tono de serie o un archivo elegido en Ajustes. Se necesita un límite confirmado y dos lecturas que lo superen en al menos 4 km/h para emitir un aviso; hay un intervalo mínimo de 30 segundos y no se repite por mantenerse por encima. No es un margen legal: atiende siempre a la señalización.
-- **Vista previa sin GPS** en Ajustes, para ver la interfaz sin iniciar un trayecto. Usa datos ficticios y no suena.
+- **Velocímetro por GPS** a pantalla completa. Pulsa **Iniciar** y concede ubicación precisa. **Finalizar** cancela la ubicación, el flotante y el sonido. Durante el trayecto Android mantiene un servicio visible en la notificación.
+- **Flotante** opcional, con velocidad y señal circular para el límite. En **Ajustes → Colocar**, con el vehículo parado, arrastra para mover, usa la esquina inferior derecha para redimensionar y pulsa la marca superior para salir de edición. Conserva tamaño y posición. Usa la superposición estándar de Android, sin leer ni depender de Waze o Google Maps.
+- **Límites offline.** Instala un paquete en **Ajustes → Importar mapa**. El APK genérico no incluye mapas. Si el GPS no distingue la vía, falta cobertura o no hay un límite fiable, no se inventa uno.
+- **Avisos audibles durante el trayecto** con margen configurable, aviso único o repetición, y sonido de serie o personalizado. El **tope personal** opcional suena distinto y solo se usa cuando se desconoce el límite vial. No es un valor oficial ni aparece como señal de la vía.
+- **Simulación sin GPS** en Ajustes, para ver cómo cambia el velocímetro y probar los avisos sin salir a conducir.
 
 El mapa es una ayuda. No sustituye a la señalización. Configura posición, audio y mapas con el vehículo parado.
 

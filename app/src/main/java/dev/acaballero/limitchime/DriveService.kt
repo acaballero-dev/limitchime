@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
@@ -37,6 +38,8 @@ data class DriveState(
     val overlayVisible: Boolean = false,
     val overlayEditing: Boolean = false,
     val message: String? = null,
+    val limitStatus: String? = null,
+    val personalCapKmh: Int? = null,
 )
 
 class DriveService : Service() {
@@ -44,6 +47,29 @@ class DriveService : Service() {
         const val PREFS = "limitchime_preferences"
         const val KEY_SOUND_URI = "alert_sound_uri"
         const val KEY_SOUND_ENABLED = "alert_sound_enabled"
+        const val KEY_ALERT_MARGIN = "alert_margin_kmh"
+        const val KEY_ALERT_REPEAT = "alert_repeat"
+        const val KEY_PERSONAL_CAP_ENABLED = "personal_cap_enabled"
+        const val KEY_PERSONAL_CAP_KMH = "personal_cap_kmh"
+        const val DEFAULT_ALERT_MARGIN = AlertGate.DEFAULT_MARGIN
+        const val MAX_ALERT_MARGIN = AlertGate.MAX_MARGIN
+        const val ALERT_REPEAT_SECONDS = AlertGate.REPEAT_SECONDS
+        private var soundPreview: SoundCue? = null
+
+        /** Explicit settings action, independent from the sound enabled switch. Call on main. */
+        fun previewSound(context: Context, personal: Boolean = false): Boolean {
+            if (state.value.active) return false
+            val app = context.applicationContext
+            val source = app.getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_SOUND_URI, null)
+            val player = soundPreview ?: SoundCue(app).also { soundPreview = it }
+            return if (personal) player.playPersonal { !state.value.active }
+                else player.play(source) { !state.value.active }
+        }
+
+        fun stopSoundPreview() {
+            soundPreview?.stop()
+            soundPreview = null
+        }
         private const val START = "dev.acaballero.limitchime.START"
         private const val STOP = "dev.acaballero.limitchime.STOP"
         private const val OVERLAY = "dev.acaballero.limitchime.OVERLAY"
@@ -74,12 +100,13 @@ class DriveService : Service() {
     private var running = false // main thread only
     private var terminationMessage: String? = null
     private var overlay: OverlayController? = null
-    private var player: MediaPlayer? = null
-    private var tone: ToneGenerator? = null
-    private var overCount = 0
-    private var fired = false
-    private var lastLimit: Int? = null
-    private var lastAlert = -30_000L
+    private val alertGate = AlertGate()
+    private var previousTarget: AlertTarget? = null
+    private val alertSound by lazy { SoundCue(applicationContext) }
+    private val alertPrefs = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == KEY_SOUND_ENABLED || key == KEY_SOUND_URI || key == KEY_ALERT_MARGIN ||
+            key == KEY_PERSONAL_CAP_ENABLED || key == KEY_PERSONAL_CAP_KMH) alertSound.stop()
+    }
     private val stale = Runnable { clearReading("Buscando señal GPS…") }
 
     private val listener = object : LocationListener {
@@ -93,16 +120,23 @@ class DriveService : Service() {
                 (!location.hasSpeedAccuracy() || location.speedAccuracyMetersPerSecond in 0f..3f)) {
                 (location.speed * 3.6f).takeIf { it <= 400f }?.roundToInt()
             } else null
-            val limit = if (location.hasAccuracy() && location.accuracy in 0f..25f) {
-                runCatching { limits?.lookup(location) }.getOrNull()?.takeIf { it in 1..200 }
-            } else null
+            // Pass weak fixes through so they immediately clear matcher continuity.
+            val matcher = limits
+            val (limit, limitStatus) = if (matcher == null) null to "Mapa offline no disponible"
+            else runCatching {
+                val known = matcher.lookup(location)
+                known to if (known == null) matcher.lastStatus else null
+            }.getOrElse { null to "Mapa offline no disponible" }
             main.post {
                 if (!running) return@post
                 val remaining = STALE_MS - (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000L
                 if (remaining <= 0) { clearReading("Buscando señal GPS…"); return@post }
                 main.removeCallbacks(stale)
                 main.postDelayed(stale, remaining)
-                display(mutable.value.copy(speedKmh = speed, limitKmh = limit, message = if (speed == null) "Velocidad GPS sin confirmar" else null))
+                display(mutable.value.copy(speedKmh = speed, limitKmh = limit, limitStatus = limitStatus,
+                    personalCapKmh = if (limit == null && speed != null && prefs.getBoolean(KEY_SOUND_ENABLED, true))
+                        currentPersonalCap() else null,
+                    message = if (speed == null) "Velocidad GPS sin confirmar" else null))
                 if (speed != null && speed > 3 && mutable.value.overlayEditing) window(true, false)
                 evaluateSound(speed, limit)
             }
@@ -133,6 +167,7 @@ class DriveService : Service() {
             fail("Concede ubicación precisa para iniciar el trayecto."); return
         }
         try {
+            stopSoundPreview()
             val notice = notification()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) startForeground(NOTICE, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
             else startForeground(NOTICE, notice)
@@ -140,6 +175,7 @@ class DriveService : Service() {
             Handler(worker.looper).post { limits = runCatching { OfflineLimits(applicationContext) }.getOrNull() }
             locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1_000L, 0f, listener, worker.looper)
             running = true
+            prefs.registerOnSharedPreferenceChangeListener(alertPrefs)
             val hasGps = locations.isProviderEnabled(LocationManager.GPS_PROVIDER)
             display(DriveState(active = true, message = if (hasGps) "Buscando señal GPS…" else "Activa la ubicación del teléfono"))
         } catch (_: RuntimeException) { fail("No se pudo iniciar la ubicación GPS.") }
@@ -148,7 +184,7 @@ class DriveService : Service() {
     private fun display(value: DriveState) { mutable.value = value; overlay?.render(value) }
     private fun clearReading(message: String) {
         main.removeCallbacks(stale)
-        display(mutable.value.copy(speedKmh = null, limitKmh = null, message = message))
+        display(mutable.value.copy(speedKmh = null, limitKmh = null, limitStatus = null, personalCapKmh = null, message = message))
         evaluateSound(null, null)
     }
     private fun window(show: Boolean, edit: Boolean) {
@@ -162,47 +198,34 @@ class DriveService : Service() {
         display(mutable.value.copy(overlayVisible = success, overlayEditing = success && edit,
             message = if (!success) "No se pudo mostrar el flotante. Comprueba el permiso." else mutable.value.message))
     }
+    private fun currentPersonalCap(): Int? =
+        if (prefs.getBoolean(KEY_PERSONAL_CAP_ENABLED, false)) prefs.getInt(KEY_PERSONAL_CAP_KMH,
+            AlertTarget.DEFAULT_PERSONAL).coerceIn(AlertTarget.MIN_PERSONAL, AlertTarget.MAX_PERSONAL) else null
+
     private fun evaluateSound(speed: Int?, limit: Int?) {
-        if (limit == null || speed == null) { lastLimit = null; overCount = 0; fired = false; stopSound(); return }
-        if (lastLimit != limit) { lastLimit = limit; overCount = 0; fired = false; stopSound() }
-        if (!prefs.getBoolean(KEY_SOUND_ENABLED, true)) { stopSound(); return }
-        if (speed <= limit + 1) { fired = false; overCount = 0; stopSound(); return }
-        if (speed < limit + 4) { overCount = 0; return }
-        overCount = (overCount + 1).coerceAtMost(2)
+        val target = AlertTarget.pick(limit, currentPersonalCap())
         val now = SystemClock.elapsedRealtime()
-        if (!fired && overCount >= 2 && now - lastAlert >= 30_000L) {
-            fired = true; lastAlert = now; playSound()
+        if (previousTarget != target) {
+            alertGate.decide(null, null, 0, false, false, now)
+            alertSound.stop()
+            previousTarget = target
+        }
+        val margin = if (target?.isPersonal == true) 0 else currentMargin()
+        when (alertGate.decide(speed, target?.speedKmh, margin, prefs.getBoolean(KEY_ALERT_REPEAT, false),
+            prefs.getBoolean(KEY_SOUND_ENABLED, true), now)) {
+            AlertGate.Decision.SILENCE -> alertSound.stop()
+            AlertGate.Decision.NONE -> Unit
+            AlertGate.Decision.CHIME -> if (target?.isPersonal == true) alertSound.playPersonal { alertValid(target) }
+                else alertSound.play(prefs.getString(KEY_SOUND_URI, null)) { alertValid(target) }
         }
     }
-    private fun stopSound() {
-        player?.release(); player = null
-        tone?.release(); tone = null
-    }
-    private fun playSound() {
-        stopSound()
-        val src = prefs.getString(KEY_SOUND_URI, null)
-        if (src.isNullOrBlank()) { defaultSound(); return }
-        val fresh = MediaPlayer()
-        player = fresh
-        try {
-            fresh.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
-            fresh.setDataSource(this, Uri.parse(src))
-            fresh.setOnPreparedListener { if (player === fresh && alertValid()) runCatching { fresh.start() } else if (player === fresh) stopSound() }
-            fresh.setOnCompletionListener { if (player === fresh) stopSound() }
-            fresh.setOnErrorListener { _, _, _ -> if (player === fresh) { stopSound(); if (alertValid()) defaultSound() }; true }
-            fresh.prepareAsync()
-            main.postDelayed({ if (player === fresh) stopSound() }, 3_000L)
-        } catch (_: Exception) { stopSound(); defaultSound() }
-    }
-    private fun alertValid(): Boolean {
+    private fun currentMargin() = prefs.getInt(KEY_ALERT_MARGIN, DEFAULT_ALERT_MARGIN)
+    private fun alertValid(target: AlertTarget?): Boolean {
         val reading = state.value
-        return running && reading.speedKmh != null && reading.limitKmh != null && reading.speedKmh >= reading.limitKmh + 4
-    }
-    private fun defaultSound() {
-        runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 55) }.getOrNull()?.let { buzzer ->
-            tone = buzzer; buzzer.startTone(ToneGenerator.TONE_PROP_BEEP2, 345)
-            main.postDelayed({ if (tone === buzzer) { tone = null; buzzer.release() } }, 500L)
-        }
+        return target != null && running && prefs.getBoolean(KEY_SOUND_ENABLED, true) &&
+            AlertTarget.pick(reading.limitKmh, currentPersonalCap()) == target &&
+            reading.speedKmh != null && reading.speedKmh >=
+                AlertGate.threshold(target.speedKmh, if (target.isPersonal) 0 else currentMargin())
     }
     @Suppress("DEPRECATION")
     private fun notification(): Notification {
@@ -224,9 +247,75 @@ class DriveService : Service() {
         runCatching { locations.removeUpdates(listener) }
         if (::worker.isInitialized) Handler(worker.looper).post { runCatching { limits?.close() }; worker.quitSafely() }
         overlay?.close(); overlay = null
-        stopSound()
+        prefs.unregisterOnSharedPreferenceChangeListener(alertPrefs)
+        alertSound.stop()
         mutable.value = DriveState(message = terminationMessage)
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
+    }
+}
+
+/** Main-thread player shared by on-road alerts and the settings preview. */
+private class SoundCue(private val context: Context) {
+    private val main = Handler(Looper.getMainLooper())
+    private var player: MediaPlayer? = null
+    private var tone: ToneGenerator? = null
+    private val release = Runnable { stop() }
+
+    fun stop() {
+        main.removeCallbacks(release)
+        val oldPlayer = player
+        val oldTone = tone
+        player = null
+        tone = null
+        oldPlayer?.let { runCatching { it.release() } }
+        oldTone?.let { runCatching { it.release() } }
+    }
+
+    fun play(source: String?, allowed: () -> Boolean): Boolean {
+        stop()
+        if (!allowed()) return false
+        if (source.isNullOrBlank()) return beep()
+        return try {
+            val fresh = MediaPlayer().also { player = it }
+            fresh.setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
+            fresh.setDataSource(context, Uri.parse(source))
+            fresh.setOnPreparedListener {
+                if (player === fresh) {
+                    if (allowed()) {
+                        runCatching { fresh.start() }.onFailure { stop(); beep() }
+                    } else stop()
+                }
+            }
+            fresh.setOnCompletionListener { if (player === fresh) stop() }
+            fresh.setOnErrorListener { _, _, _ ->
+                if (player === fresh) {
+                    stop()
+                    if (allowed()) beep()
+                }
+                true
+            }
+            fresh.prepareAsync()
+            main.postDelayed(release, 3_000L)
+            true
+        } catch (_: Exception) {
+            stop()
+            allowed() && beep()
+        }
+    }
+
+    fun playPersonal(allowed: () -> Boolean): Boolean {
+        stop()
+        return allowed() && beep(ToneGenerator.TONE_PROP_BEEP, 160)
+    }
+
+    private fun beep(kind: Int = ToneGenerator.TONE_PROP_BEEP2, duration: Int = 345): Boolean {
+        val buzzer = runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 55) }.getOrNull() ?: return false
+        tone = buzzer
+        val started = runCatching { buzzer.startTone(kind, duration) }.getOrDefault(false)
+        if (started) main.postDelayed(release, 500L) else stop()
+        return started
     }
 }

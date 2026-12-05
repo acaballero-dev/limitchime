@@ -14,7 +14,11 @@ import kotlin.math.*
 class OfflineLimits(context: Context) : Closeable {
     private val app = context.applicationContext
     private var db: SQLiteDatabase? = null
+    private var sourcePath: String? = null
     private var attemptedStamp = -1L
+    private var extent: DoubleArray? = null
+    var lastStatus: String? = null
+        private set
     private var previous: Candidate? = null
     private var previousAt = 0L
     private var previousFix = 0L
@@ -29,22 +33,32 @@ class OfflineLimits(context: Context) : Closeable {
         val lon = location.longitude
         if (!location.hasAccuracy() || !location.accuracy.isFinite() || location.accuracy !in 0f..18f ||
             age !in 0..4_000_000_000L || !lat.isFinite() || !lon.isFinite() ||
-            abs(lat) >= 85 || abs(lon) >= 179.99) return clear()
+            abs(lat) >= 85 || abs(lon) >= 179.99) return clear("GPS débil o sin señal reciente")
         val source = pack(app)
         val stamp = source.lastModified()
         if (stamp == 0L) {
             db?.close()
             db = null
             attemptedStamp = -1L
-            return clear()
+            return clear("Sin mapa offline")
         }
-        if (attemptedStamp != stamp) {
+        if (attemptedStamp != stamp || sourcePath != source.path) {
             db?.close()
             previous = null
             attemptedStamp = stamp
+            sourcePath = source.path
             db = runCatching { open(source) }.getOrNull()
+            extent = runCatching { db?.rawQuery(
+                "SELECT MIN(x),MAX(x),MIN(y),MAX(y) FROM tiles", null
+            )?.use { if (!it.moveToFirst() || it.isNull(0)) null else DoubleArray(4) { i -> it.getDouble(i) } } }.getOrNull()
         }
-        val database = db ?: return clear()
+        val database = db ?: return clear("Mapa offline no disponible")
+        extent?.let { bounds ->
+            val x = tile(lon)
+            val y = tile(lat)
+            if (x < bounds[0] - 1 || x > bounds[1] + 1 || y < bounds[2] - 1 || y > bounds[3] + 1)
+                return clear("Fuera de la zona cubierta por el mapa")
+        }
         val mLat = 111_195.0
         val mLon = mLat * cos(Math.toRadians(lat))
         val radius = max(24.0, location.accuracy.toDouble() + 13.0)
@@ -63,7 +77,7 @@ class OfflineLimits(context: Context) : Closeable {
                    WHERE t.x BETWEEN ? AND ? AND t.y BETWEEN ? AND ? LIMIT 513""",
                 bounds
             ).use { cursor ->
-                if (cursor.count >= 513) return clear()
+                if (cursor.count >= 513) return clear("Demasiadas vías cercanas")
                 while (cursor.moveToNext()) {
                     val ax = (cursor.getDouble(2) - lon) * mLon
                     val ay = (cursor.getDouble(3) - lat) * mLat
@@ -97,24 +111,27 @@ class OfflineLimits(context: Context) : Closeable {
                     candidates.add(Candidate(speed, distance, cursor.getLong(1)))
                 }
             }
-            val winner = candidates.minByOrNull { it.distance } ?: return clear()
-            if (winner.distance > max(8.0, location.accuracy * 0.9 + 3.0) ||
-                candidates.any { it.distance <= winner.distance + max(7.0, location.accuracy * 0.9) &&
-                    it.speed != winner.speed }) return clear()
-            if (winner.speed == null) return clear()
+            val winner = candidates.minByOrNull { it.distance } ?: return clear("No hay una vía fiable cerca")
+            if (winner.distance > max(8.0, location.accuracy * 0.9 + 3.0))
+                return clear("No hay una vía fiable cerca")
+            if (candidates.any { it.distance <= winner.distance + max(7.0, location.accuracy * 0.9) &&
+                    it.speed != winner.speed }) return clear("Vías cercanas con límites distintos o desconocidos")
+            if (winner.speed == null) return clear("La vía no tiene un límite confirmado en el mapa")
             val old = previous
             val continuity = location.elapsedRealtimeNanos > previousFix && now - previousAt <= 5_000_000_000L && old != null && old.road == winner.road && old.speed == winner.speed
             previous = winner
             previousAt = now
             previousFix = location.elapsedRealtimeNanos
             // Two fixes agree before restoring or switching to a known limit.
+            lastStatus = if (continuity) null else "Confirmando la vía…"
             if (continuity) winner.speed else null
         } catch (_: RuntimeException) {
-            clear()
+            clear("No se pudo consultar el mapa")
         }
     }
 
-    private fun clear(): Int? {
+    private fun clear(status: String? = null): Int? {
+        lastStatus = status
         previous = null
         previousAt = 0L
         previousFix = 0L
@@ -137,16 +154,28 @@ class OfflineLimits(context: Context) : Closeable {
 
         private fun delta(a: Double, b: Double): Double = abs((a - b + 540) % 360 - 180)
         private fun tile(value: Double): Int = floor(value / TILE_SIZE).toInt()
-        private fun pack(context: Context) = File(context.noBackupFilesDir, "limitchime-map.sqlite")
+        private const val BUNDLED_ASSET = "limitchime-offline.sqlite"
+        private fun imported(context: Context) = File(context.noBackupFilesDir, "limitchime-map.sqlite")
+        private fun bundled(context: Context) = File(context.noBackupFilesDir, "limitchime-bundled-v2.sqlite")
+        private fun pack(context: Context) = imported(context).takeIf { it.isFile } ?: bundled(context)
         fun isInstalled(context: Context): Boolean = pack(context).isFile
+        fun isUsingBundled(context: Context): Boolean = !imported(context).isFile && bundled(context).isFile
+
+        /** The build may include a default map; manual imports always take precedence. */
+        fun prepareBundled(context: Context) {
+            val dst = bundled(context)
+            if (dst.isFile || imported(context).isFile || BUNDLED_ASSET !in context.assets.list("").orEmpty()) return
+            context.assets.open(BUNDLED_ASSET).use { installTo(dst, it) }
+        }
 
         private fun open(path: File): SQLiteDatabase =
             SQLiteDatabase.openDatabase(path.path, null,
                 SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS)
 
         /** Synchronously validate and atomically replace an offline pack; call from an IO thread. */
-        fun install(context: Context, input: InputStream) {
-            val dst = pack(context)
+        fun install(context: Context, input: InputStream) = installTo(imported(context), input)
+
+        private fun installTo(dst: File, input: InputStream) {
             val tmp = File.createTempFile("offline-", ".sqlite", dst.parentFile)
             try {
                 tmp.outputStream().use { out ->

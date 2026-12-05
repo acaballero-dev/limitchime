@@ -9,6 +9,7 @@ import android.graphics.PixelFormat
 import android.graphics.Point
 import android.graphics.Typeface
 import android.hardware.display.DisplayManager
+import android.hardware.input.InputManager
 import android.os.Build
 import android.provider.Settings
 import android.view.Display
@@ -98,8 +99,14 @@ internal class OverlayController(private val context: Context, private val done:
             label(canvas, "km/h", 54f, 65f, 12f, muted, textTypeface)
             val limit = reading.limitKmh
             if (limit == null) {
-                label(canvas, "—", 153f, 31f, 29f, digits, bold)
-                label(canvas, "SIN DATO", 153f, 56f, 11f, muted, textTypeface)
+                val cap = reading.personalCapKmh
+                if (cap != null) {
+                    label(canvas, "SIN DATO", 153f, 27f, 11f, muted, textTypeface)
+                    label(canvas, "TOPE $cap", 153f, 48f, 15f, digits, textTypeface)
+                } else {
+                    label(canvas, "—", 153f, 31f, 29f, digits, bold)
+                    label(canvas, "SIN DATO", 153f, 56f, 11f, muted, textTypeface)
+                }
             } else {
                 fill(Color.rgb(250,245,232)); canvas.drawCircle(153f,38f,25f,paint)
                 stroke(Color.rgb(171,48,36),4f); canvas.drawCircle(153f,38f,23f,paint)
@@ -124,7 +131,10 @@ internal class OverlayController(private val context: Context, private val done:
                 MotionEvent.ACTION_MOVE -> if (!inDone) {
                     val dx = (event.rawX - originX).roundToInt()
                     val dy = (event.rawY - originY).roundToInt()
-                    if (inHandle) params.width = initialWidth + dx else { params.x = initialX + dx; params.y = initialY + dy }
+                    if (inHandle) {
+                        val dyAsWidth = (dy * 198f / 77f).roundToInt()
+                        params.width = initialWidth + if (abs(dx) >= abs(dyAsWidth)) dx else dyAsWidth
+                    } else { params.x = initialX + dx; params.y = initialY + dy }
                     reposition()
                 }
                 MotionEvent.ACTION_UP -> {
@@ -142,8 +152,13 @@ internal class OverlayController(private val context: Context, private val done:
         editing = edit
         params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             (if (editing) 0 else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
-        // Android 12+ rejects passing touches through overly opaque overlays.
-        params.alpha = if (!editing && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) .79f else 1f
+        // Only one overlay is shown. Query this device's limit instead of hard-coding it.
+        params.alpha = if (!editing && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val threshold = runCatching {
+                windowContext.getSystemService(InputManager::class.java).getMaximumObscuringOpacityForTouch()
+            }.getOrDefault(.8f)
+            (threshold - .01f).coerceIn(0f, .99f)
+        } else 1f
         return runCatching {
             constrain()
             if (!attached) { windows.addView(face, params); attached = true }

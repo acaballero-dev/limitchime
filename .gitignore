@@ -13,3 +13,9 @@ __pycache__/
 *.keystore
 *.gpx
 *.kml
+*.apk
+*.osm
+*.gpkg
+*.poly
+*.geojson
+private-assets/
