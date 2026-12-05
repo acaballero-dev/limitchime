@@ -1,0 +1,15 @@
+.gradle/
+.kotlin/
+.idea/
+**/build/
+local.properties
+__pycache__/
+*.pyc
+.env*
+*.pbf
+*.sqlite*
+*.db*
+*.jks
+*.keystore
+*.gpx
+*.kml
