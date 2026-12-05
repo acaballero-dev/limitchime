@@ -58,7 +58,8 @@ public class MapSmokeRunner extends Instrumentation {
 
     private static void createFixture(File path, boolean parallel) {
         if (path.exists()) path.delete();
-        try (SQLiteDatabase db = SQLiteDatabase.openOrCreateDatabase(path, null)) {
+        try (SQLiteDatabase db = SQLiteDatabase.openDatabase(path.getAbsolutePath(), null,
+                SQLiteDatabase.CREATE_IF_NECESSARY | SQLiteDatabase.NO_LOCALIZED_COLLATORS)) {
             db.execSQL("PRAGMA application_id=1279479629");
             db.execSQL("PRAGMA user_version=1");
             db.execSQL("CREATE TABLE segments(id INTEGER PRIMARY KEY,road INTEGER,ax REAL,ay REAL,bx REAL,by REAL,f INTEGER,b INTEGER,direction INTEGER)");
