@@ -96,7 +96,8 @@ internal class OverlayController(private val context: Context, private val done:
                     }
                 }
             }
-            label(canvas, "km/h", 54f, 65f, 12f, muted, textTypeface)
+            val fixed = reading.fixedCapKmh
+            label(canvas, if (fixed == null) "km/h" else "km/h  ·  TOPE $fixed", 54f, 65f, 12f, muted, textTypeface)
             val limit = reading.limitKmh
             if (limit == null) {
                 val cap = reading.personalCapKmh
@@ -111,6 +112,7 @@ internal class OverlayController(private val context: Context, private val done:
                 fill(Color.rgb(250,245,232)); canvas.drawCircle(153f,38f,25f,paint)
                 stroke(Color.rgb(171,48,36),4f); canvas.drawCircle(153f,38f,23f,paint)
                 label(canvas, limit.toString(), 153f, 39f, if (limit >= 100) 22f else 26f, Color.rgb(34,35,30), bold)
+                if (reading.limitFromTomTom) label(canvas, "TomTom", 153f, 69f, 10f, muted, textTypeface)
             }
             if (editing) {
                 fill(edge); canvas.drawRoundRect(173f, 0f, 198f, 24f, 3f, 3f, paint)
@@ -171,7 +173,8 @@ internal class OverlayController(private val context: Context, private val done:
         reading = new
         val speed = new.speedKmh?.toString() ?: "sin confirmar"
         val limit = new.limitKmh?.toString() ?: "sin confirmar"
-        face.contentDescription = "Velocidad: " + speed + ". Límite: " + limit + "."
+        face.contentDescription = "Velocidad: " + speed + ". Límite: " + limit + "." +
+            if (new.limitFromTomTom) " Fuente: TomTom." else ""
         face.invalidate()
     }
     fun reposition() {

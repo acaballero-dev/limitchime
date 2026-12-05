@@ -49,6 +49,28 @@ public class MapSmokeRunner extends Instrumentation {
                     "Parallel 30/50 lanes produced a limit");
             }
             result.putString("map", "PASS: confirmation, weak GPS, out of coverage, parallel roads");
+            TomTomPrefs tomTom = new TomTomPrefs(c);
+            if (!tomTom.getHasKey()) {
+                check(!tomTom.getEnabled(), "TomTom was enabled without a key");
+                check(!tomTom.save("x"), "Invalid key accepted");
+                String fixtureKey = "fixtureNotARealApiKey12345";
+                try {
+                    check(tomTom.save(fixtureKey), "Could not store test key");
+                    check(fixtureKey.equals(tomTom.readKey()), "Could not read test key back");
+                    check(!tomTom.getEnabled(), "Saving a key enabled GPS sharing");
+                    check(!tomTom.getPreferences().getAll().containsValue(fixtureKey), "Test key saved in plaintext");
+                    tomTom.toggle(true);
+                    check(tomTom.getEnabled(), "Explicit opt in did not enable");
+                    tomTom.toggle(false);
+                    check(!tomTom.getEnabled(), "Opt out did not disable");
+                } finally {
+                    tomTom.forget();
+                }
+                check(!tomTom.getHasKey() && tomTom.readKey() == null, "Deleted test key still present");
+                result.putString("tomtomKey", "PASS: encrypted storage, explicit consent, deletion");
+            }
+            result.putString("tomtomMock", TomTomSmoke.run());
+            result.putString("audio", SoundSmokeChecks.run(c));
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError error) {
             result.putString("error", error.toString());

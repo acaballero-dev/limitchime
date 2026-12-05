@@ -40,6 +40,8 @@ data class DriveState(
     val message: String? = null,
     val limitStatus: String? = null,
     val personalCapKmh: Int? = null,
+    val fixedCapKmh: Int? = null,
+    val limitFromTomTom: Boolean = false,
 )
 
 class DriveService : Service() {
@@ -48,27 +50,94 @@ class DriveService : Service() {
         const val KEY_SOUND_URI = "alert_sound_uri"
         const val KEY_SOUND_ENABLED = "alert_sound_enabled"
         const val KEY_ALERT_MARGIN = "alert_margin_kmh"
+        const val KEY_ALERT_MARGIN_PERCENT = "alert_margin_percent"
+        const val KEY_ALERT_MARGIN_USES_PERCENT = "alert_margin_uses_percent"
         const val KEY_ALERT_REPEAT = "alert_repeat"
+        const val KEY_ALERT_MODE = "alert_mode"
+        const val KEY_ALERT_INTERVAL = "alert_interval_seconds"
+        const val KEY_ALERT_INTERVAL_MS = "alert_interval_ms"
+        const val KEY_ALERT_COUNT = "alert_play_count"
+        const val KEY_SOUND_NAME = "alert_sound_name"
+
+        internal fun loadPattern(prefs: SharedPreferences): AlertPattern {
+            val mode = AlertMode.entries.firstOrNull { it.id == prefs.getString(KEY_ALERT_MODE, null) }
+                ?: AlertPattern.legacy(prefs.getBoolean(KEY_ALERT_REPEAT, false)).mode
+            return AlertPattern(mode,
+                prefs.getInt(KEY_ALERT_INTERVAL_MS, prefs.getInt(KEY_ALERT_INTERVAL, ALERT_REPEAT_SECONDS).coerceIn(1, 120) * 1_000)
+                    .coerceIn(AlertPattern.MIN_INTERVAL_MS, AlertPattern.MAX_INTERVAL_MS),
+                prefs.getInt(KEY_ALERT_COUNT, AlertPattern.DEFAULT_COUNT).coerceIn(AlertPattern.MIN_COUNT, AlertPattern.MAX_COUNT))
+        }
+
+        internal fun savePattern(prefs: SharedPreferences, pattern: AlertPattern) {
+            prefs.edit().putString(KEY_ALERT_MODE, pattern.mode.id)
+                .putInt(KEY_ALERT_INTERVAL_MS, pattern.intervalMillis.coerceIn(AlertPattern.MIN_INTERVAL_MS, AlertPattern.MAX_INTERVAL_MS))
+                .putInt(KEY_ALERT_COUNT, pattern.count.coerceIn(AlertPattern.MIN_COUNT, AlertPattern.MAX_COUNT)).apply()
+        }
         const val KEY_PERSONAL_CAP_ENABLED = "personal_cap_enabled"
         const val KEY_PERSONAL_CAP_KMH = "personal_cap_kmh"
+        const val KEY_LAST_FIXED_CAP = "last_fixed_cap"
+        private const val EXTRA_FIXED_CAP = "fixed_cap"
         const val DEFAULT_ALERT_MARGIN = AlertGate.DEFAULT_MARGIN
         const val MAX_ALERT_MARGIN = AlertGate.MAX_MARGIN
         const val ALERT_REPEAT_SECONDS = AlertGate.REPEAT_SECONDS
         private var soundPreview: SoundCue? = null
+        private val previewRunning = MutableStateFlow(false)
+        val soundPreviewActive = previewRunning.asStateFlow()
+        private val previewTimer by lazy { Handler(Looper.getMainLooper()) }
+        private var sequenceRunning = false
+
+        private fun previewPlayer(app: Context) = soundPreview ?: SoundCue(app) {
+            previewRunning.value = it || sequenceRunning
+        }.also { soundPreview = it }
 
         /** Explicit settings action, independent from the sound enabled switch. Call on main. */
-        fun previewSound(context: Context, personal: Boolean = false): Boolean {
+        fun previewSound(context: Context, personal: Boolean = false, maxClipMs: Long = AlertPattern.MAX_CLIP_MS): Boolean {
             if (state.value.active) return false
+            stopSoundPreview()
             val app = context.applicationContext
             val source = app.getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_SOUND_URI, null)
-            val player = soundPreview ?: SoundCue(app).also { soundPreview = it }
+            val player = previewPlayer(app)
             return if (personal) player.playPersonal { !state.value.active }
-                else player.play(source) { !state.value.active }
+                else player.play(source, maxClipMs) { !state.value.active }
+        }
+
+        /** Simulate the cadence for up to 15 seconds, without GPS or a drive session. */
+        internal fun previewPattern(context: Context, pattern: AlertPattern): Boolean {
+            if (state.value.active || pattern.mode == AlertMode.SINGLE) return false
+            stopSoundPreview()
+            val app = context.applicationContext
+            val source = app.getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_SOUND_URI, null)
+            val player = previewPlayer(app)
+            val ends = SystemClock.elapsedRealtime() + 15_000L
+            sequenceRunning = true
+            val pulse = object : Runnable {
+                var count = 0
+                override fun run() {
+                    val remaining = ends - SystemClock.elapsedRealtime()
+                    if (!sequenceRunning || state.value.active || remaining <= 0L) {
+                        stopSoundPreview()
+                        return
+                    }
+                    val started = player.play(source, minOf(pattern.clipMs, remaining)) {
+                        sequenceRunning && !state.value.active && SystemClock.elapsedRealtime() < ends
+                    }
+                    if (!started) { stopSoundPreview(); return }
+                    count++
+                    if (count < pattern.maxPlays && pattern.intervalMs < remaining)
+                        previewTimer.postDelayed(this, pattern.intervalMs)
+                    else previewTimer.postDelayed({ stopSoundPreview() }, minOf(remaining, pattern.clipMs))
+                }
+            }
+            pulse.run()
+            return sequenceRunning
         }
 
         fun stopSoundPreview() {
+            sequenceRunning = false
+            previewTimer.removeCallbacksAndMessages(null)
             soundPreview?.stop()
             soundPreview = null
+            previewRunning.value = false
         }
         private const val START = "dev.acaballero.limitchime.START"
         private const val STOP = "dev.acaballero.limitchime.STOP"
@@ -79,8 +148,10 @@ class DriveService : Service() {
         private const val STALE_MS = 6_000L
         private val mutable = MutableStateFlow(DriveState())
         val state = mutable.asStateFlow()
-        fun start(context: Context) {
-            runCatching { context.startForegroundService(Intent(context, DriveService::class.java).setAction(START)) }
+        fun start(context: Context, fixedCap: Int? = null) {
+            val intent = Intent(context, DriveService::class.java).setAction(START)
+            if (fixedCap != null) intent.putExtra(EXTRA_FIXED_CAP, fixedCap)
+            runCatching { context.startForegroundService(intent) }
                 .onFailure { mutable.value = DriveState(message = "No se pudo iniciar el trayecto.") }
         }
         fun stop(context: Context) { context.stopService(Intent(context, DriveService::class.java)) }
@@ -97,15 +168,31 @@ class DriveService : Service() {
     private val prefs by lazy { getSharedPreferences(PREFS, MODE_PRIVATE) }
     private lateinit var worker: HandlerThread
     private var limits: OfflineLimits? = null // worker thread only
+    private val onlineSettings by lazy { TomTomPrefs(applicationContext) }
+    @Volatile private var onlineLimits: TomTomProvider? = null
+    private val onlinePrefsChange = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == TomTomPrefs.ENABLED && !onlineSettings.enabled) {
+            onlineLimits?.clear()
+            if (running && mutable.value.limitFromTomTom) clearReading("TomTom desactivado")
+        }
+    }
     private var running = false // main thread only
     private var terminationMessage: String? = null
     private var overlay: OverlayController? = null
     private val alertGate = AlertGate()
     private var previousTarget: AlertTarget? = null
     private val alertSound by lazy { SoundCue(applicationContext) }
+    private var readingValidUntil = 0L
+    private val repeatAlert = Runnable { repeatAlertIfValid() }
     private val alertPrefs = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == KEY_SOUND_ENABLED || key == KEY_SOUND_URI || key == KEY_ALERT_MARGIN ||
-            key == KEY_PERSONAL_CAP_ENABLED || key == KEY_PERSONAL_CAP_KMH) alertSound.stop()
+            key == KEY_ALERT_MARGIN_PERCENT || key == KEY_ALERT_MARGIN_USES_PERCENT ||
+            key == KEY_PERSONAL_CAP_ENABLED || key == KEY_PERSONAL_CAP_KMH || key == KEY_ALERT_MODE ||
+            key == KEY_ALERT_COUNT || key == KEY_ALERT_INTERVAL_MS) {
+            main.removeCallbacks(repeatAlert)
+            alertGate.decide(null, null, 0, false, false, SystemClock.elapsedRealtime())
+            alertSound.stop()
+        }
     }
     private val stale = Runnable { clearReading("Buscando señal GPS…") }
 
@@ -122,18 +209,30 @@ class DriveService : Service() {
             } else null
             // Pass weak fixes through so they immediately clear matcher continuity.
             val matcher = limits
-            val (limit, limitStatus) = if (matcher == null) null to "Mapa offline no disponible"
+            val (offlineLimit, offlineStatus) = if (matcher == null) null to "Mapa offline no disponible"
             else runCatching {
                 val known = matcher.lookup(location)
                 known to if (known == null) matcher.lastStatus else null
             }.getOrElse { null to "Mapa offline no disponible" }
+            val provider = onlineLimits
+            val online = if (offlineLimit == null && onlineSettings.enabled) {
+                provider?.lookup(location)
+            } else {
+                provider?.clear()
+                null
+            }
             main.post {
                 if (!running) return@post
                 val remaining = STALE_MS - (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000L
                 if (remaining <= 0) { clearReading("Buscando señal GPS…"); return@post }
                 main.removeCallbacks(stale)
                 main.postDelayed(stale, remaining)
+                readingValidUntil = location.elapsedRealtimeNanos / 1_000_000L + STALE_MS
+                val usableOnline = online.takeIf { onlineSettings.enabled }
+                val limit = offlineLimit ?: usableOnline?.limit
+                val limitStatus = if (limit == null) usableOnline?.status?.label ?: offlineStatus else null
                 display(mutable.value.copy(speedKmh = speed, limitKmh = limit, limitStatus = limitStatus,
+                    limitFromTomTom = offlineLimit == null && limit != null,
                     personalCapKmh = if (limit == null && speed != null && prefs.getBoolean(KEY_SOUND_ENABLED, true))
                         currentPersonalCap() else null,
                     message = if (speed == null) "Velocidad GPS sin confirmar" else null))
@@ -150,7 +249,8 @@ class DriveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            START -> if (!running) begin()
+            START -> if (!running) begin(intent.getIntExtra(EXTRA_FIXED_CAP, -1)
+                .takeIf { it in AlertTarget.MIN_PERSONAL..AlertTarget.MAX_PERSONAL })
             STOP -> stopSelf()
             OVERLAY -> if (running) window(intent.getBooleanExtra("visible", false), false)
             EDIT -> if (running) {
@@ -162,7 +262,7 @@ class DriveService : Service() {
         }
         return START_NOT_STICKY
     }
-    private fun begin() {
+    private fun begin(fixedCap: Int?) {
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             fail("Concede ubicación precisa para iniciar el trayecto."); return
         }
@@ -171,20 +271,24 @@ class DriveService : Service() {
             val notice = notification()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) startForeground(NOTICE, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
             else startForeground(NOTICE, notice)
+            onlineLimits = TomTomProvider(applicationContext)
             worker = HandlerThread("limitchime-gps").apply { start() }
             Handler(worker.looper).post { limits = runCatching { OfflineLimits(applicationContext) }.getOrNull() }
             locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1_000L, 0f, listener, worker.looper)
             running = true
+            onlineSettings.preferences.registerOnSharedPreferenceChangeListener(onlinePrefsChange)
             prefs.registerOnSharedPreferenceChangeListener(alertPrefs)
             val hasGps = locations.isProviderEnabled(LocationManager.GPS_PROVIDER)
-            display(DriveState(active = true, message = if (hasGps) "Buscando señal GPS…" else "Activa la ubicación del teléfono"))
+            display(DriveState(active = true, fixedCapKmh = fixedCap, message = if (hasGps) "Buscando señal GPS…" else "Activa la ubicación del teléfono"))
         } catch (_: RuntimeException) { fail("No se pudo iniciar la ubicación GPS.") }
     }
     private fun fail(message: String) { terminationMessage = message; mutable.value = DriveState(message = message); stopSelf() }
     private fun display(value: DriveState) { mutable.value = value; overlay?.render(value) }
     private fun clearReading(message: String) {
+        readingValidUntil = 0
         main.removeCallbacks(stale)
-        display(mutable.value.copy(speedKmh = null, limitKmh = null, limitStatus = null, personalCapKmh = null, message = message))
+        onlineLimits?.clear()
+        display(mutable.value.copy(speedKmh = null, limitKmh = null, limitStatus = null, limitFromTomTom = false, personalCapKmh = null, message = message))
         evaluateSound(null, null)
     }
     private fun window(show: Boolean, edit: Boolean) {
@@ -203,29 +307,54 @@ class DriveService : Service() {
             AlertTarget.DEFAULT_PERSONAL).coerceIn(AlertTarget.MIN_PERSONAL, AlertTarget.MAX_PERSONAL) else null
 
     private fun evaluateSound(speed: Int?, limit: Int?) {
-        val target = AlertTarget.pick(limit, currentPersonalCap())
+        val target = AlertTarget.pick(limit, currentPersonalCap(), state.value.fixedCapKmh, currentMargin(limit))
         val now = SystemClock.elapsedRealtime()
         if (previousTarget != target) {
             alertGate.decide(null, null, 0, false, false, now)
             alertSound.stop()
             previousTarget = target
         }
-        val margin = if (target?.isPersonal == true) 0 else currentMargin()
-        when (alertGate.decide(speed, target?.speedKmh, margin, prefs.getBoolean(KEY_ALERT_REPEAT, false),
+        val margin = if (target?.isPersonal == true) 0 else currentMargin(limit)
+        val pattern = loadPattern(prefs)
+        when (alertGate.decide(speed, target?.speedKmh, margin, pattern,
             prefs.getBoolean(KEY_SOUND_ENABLED, true), now)) {
             AlertGate.Decision.SILENCE -> alertSound.stop()
             AlertGate.Decision.NONE -> Unit
-            AlertGate.Decision.CHIME -> if (target?.isPersonal == true) alertSound.playPersonal { alertValid(target) }
-                else alertSound.play(prefs.getString(KEY_SOUND_URI, null)) { alertValid(target) }
+            AlertGate.Decision.CHIME -> playAlert(target, pattern)
         }
+        scheduleRepeat()
     }
-    private fun currentMargin() = prefs.getInt(KEY_ALERT_MARGIN, DEFAULT_ALERT_MARGIN)
+
+    private fun scheduleRepeat() {
+        main.removeCallbacks(repeatAlert)
+        val due = alertGate.nextRepeatAt() ?: return
+        if (due < readingValidUntil && alertValid(previousTarget))
+            main.postDelayed(repeatAlert, (due - SystemClock.elapsedRealtime()).coerceAtLeast(1L))
+    }
+
+    private fun repeatAlertIfValid() {
+        val target = previousTarget
+        if (!alertValid(target)) return
+        if (alertGate.repeatWithoutNewSample(SystemClock.elapsedRealtime()) == AlertGate.Decision.CHIME)
+            playAlert(target, loadPattern(prefs))
+        scheduleRepeat()
+    }
+
+    private fun playAlert(target: AlertTarget?, pattern: AlertPattern) {
+        if (target?.isPersonal == true) alertSound.playPersonal { alertValid(target) }
+        else alertSound.play(prefs.getString(KEY_SOUND_URI, null), pattern.clipMs) { alertValid(target) }
+    }
+
+    private fun currentMargin(limit: Int?) =
+        if (prefs.getBoolean(KEY_ALERT_MARGIN_USES_PERCENT, false))
+            AlertGate.marginForPercent(limit, prefs.getInt(KEY_ALERT_MARGIN_PERCENT, 10))
+        else prefs.getInt(KEY_ALERT_MARGIN, DEFAULT_ALERT_MARGIN).coerceIn(0, MAX_ALERT_MARGIN)
     private fun alertValid(target: AlertTarget?): Boolean {
         val reading = state.value
-        return target != null && running && prefs.getBoolean(KEY_SOUND_ENABLED, true) &&
-            AlertTarget.pick(reading.limitKmh, currentPersonalCap()) == target &&
+        return target != null && running && SystemClock.elapsedRealtime() < readingValidUntil && prefs.getBoolean(KEY_SOUND_ENABLED, true) &&
+            AlertTarget.pick(reading.limitKmh, currentPersonalCap(), reading.fixedCapKmh, currentMargin(reading.limitKmh)) == target &&
             reading.speedKmh != null && reading.speedKmh >=
-                AlertGate.threshold(target.speedKmh, if (target.isPersonal) 0 else currentMargin())
+                AlertGate.threshold(target.speedKmh, if (target.isPersonal) 0 else currentMargin(reading.limitKmh))
     }
     @Suppress("DEPRECATION")
     private fun notification(): Notification {
@@ -242,6 +371,9 @@ class DriveService : Service() {
         super.onConfigurationChanged(newConfig); overlay?.reposition()
     }
     override fun onDestroy() {
+        onlineSettings.preferences.unregisterOnSharedPreferenceChangeListener(onlinePrefsChange)
+        onlineLimits?.close()
+        onlineLimits = null
         running = false
         main.removeCallbacksAndMessages(null)
         runCatching { locations.removeUpdates(listener) }
@@ -256,7 +388,7 @@ class DriveService : Service() {
 }
 
 /** Main-thread player shared by on-road alerts and the settings preview. */
-private class SoundCue(private val context: Context) {
+private class SoundCue(private val context: Context, private val active: (Boolean) -> Unit = {}) {
     private val main = Handler(Looper.getMainLooper())
     private var player: MediaPlayer? = null
     private var tone: ToneGenerator? = null
@@ -270,9 +402,10 @@ private class SoundCue(private val context: Context) {
         tone = null
         oldPlayer?.let { runCatching { it.release() } }
         oldTone?.let { runCatching { it.release() } }
+        active(false)
     }
 
-    fun play(source: String?, allowed: () -> Boolean): Boolean {
+    fun play(source: String?, maxClipMs: Long, allowed: () -> Boolean): Boolean {
         stop()
         if (!allowed()) return false
         if (source.isNullOrBlank()) return beep()
@@ -298,7 +431,8 @@ private class SoundCue(private val context: Context) {
                 true
             }
             fresh.prepareAsync()
-            main.postDelayed(release, 3_000L)
+            active(true)
+            main.postDelayed(release, maxClipMs.coerceIn(400L, AlertPattern.MAX_CLIP_MS))
             true
         } catch (_: Exception) {
             stop()
@@ -315,7 +449,7 @@ private class SoundCue(private val context: Context) {
         val buzzer = runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 55) }.getOrNull() ?: return false
         tone = buzzer
         val started = runCatching { buzzer.startTone(kind, duration) }.getOrDefault(false)
-        if (started) main.postDelayed(release, 500L) else stop()
+        if (started) { active(true); main.postDelayed(release, 500L) } else stop()
         return started
     }
 }

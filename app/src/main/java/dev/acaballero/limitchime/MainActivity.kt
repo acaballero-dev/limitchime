@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -110,17 +112,45 @@ private fun LimitChime() {
     var previewStep by remember { mutableIntStateOf(0) }
     var previewRun by remember { mutableIntStateOf(0) }
     var previewEnded by remember { mutableStateOf(false) }
+    var previewFixed by remember { mutableStateOf<Int?>(null) }
+    var fixedSelected by rememberSaveable { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     var installed by remember { mutableStateOf(OfflineLimits.isInstalled(context)) }
     var bundled by remember { mutableStateOf(OfflineLimits.isUsingBundled(context)) }
     var margin by remember { mutableIntStateOf(prefs.getInt(DriveService.KEY_ALERT_MARGIN, DriveService.DEFAULT_ALERT_MARGIN).coerceIn(0, DriveService.MAX_ALERT_MARGIN)) }
-    var repeat by remember { mutableStateOf(prefs.getBoolean(DriveService.KEY_ALERT_REPEAT, false)) }
+    var soundPattern by remember { mutableStateOf(DriveService.loadPattern(prefs)) }
+    var marginUsesPercent by remember { mutableStateOf(prefs.getBoolean(DriveService.KEY_ALERT_MARGIN_USES_PERCENT, false)) }
+    var marginPercent by remember { mutableIntStateOf(prefs.getInt(DriveService.KEY_ALERT_MARGIN_PERCENT, 10).coerceIn(0, AlertGate.MAX_MARGIN_PERCENT)) }
     var capEnabled by remember { mutableStateOf(prefs.getBoolean(DriveService.KEY_PERSONAL_CAP_ENABLED, false)) }
     var personalCap by remember { mutableIntStateOf(prefs.getInt(DriveService.KEY_PERSONAL_CAP_KMH,
         AlertTarget.DEFAULT_PERSONAL).coerceIn(AlertTarget.MIN_PERSONAL, AlertTarget.MAX_PERSONAL)) }
     var alerts by remember { mutableStateOf(prefs.getBoolean(DriveService.KEY_SOUND_ENABLED, true)) }
+    var fixedSpeed by rememberSaveable { mutableIntStateOf(prefs.getInt(DriveService.KEY_LAST_FIXED_CAP, 30)
+        .coerceIn(AlertTarget.MIN_PERSONAL, AlertTarget.MAX_PERSONAL)) }
+    val previews = remember(previewFixed) {
+        previewFixed?.let { cap ->
+            listOf(DemoReading(cap-5, null, "Por debajo de tu tope"),
+                DemoReading(cap, null, "En tu tope"), DemoReading(cap+4, null, "Por encima de tu tope"),
+                DemoReading(cap+4, null, "Por encima de tu tope"), DemoReading(cap-3, null, "Por debajo de tu tope"))
+        } ?: demoReadings
+    }
+    fun startDrive() {
+        val fixed = fixedSpeed.takeIf { fixedSelected }
+        if (fixed != null) prefs.edit().putInt(DriveService.KEY_LAST_FIXED_CAP, fixed).apply()
+        fixedSelected = false
+        DriveService.start(context, fixed)
+    }
+    fun startDemo(fixed: Int? = null) {
+        previewFixed = fixed
+        previewStep = 0
+        previewEnded = false
+        preview = true
+        settings = false
+        status = null
+    }
     var custom by remember { mutableStateOf(prefs.getString(DriveService.KEY_SOUND_URI, null) != null) }
+    var soundName by remember { mutableStateOf(prefs.getString(DriveService.KEY_SOUND_NAME, null)) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(Unit) {
         val result = withContext(Dispatchers.IO) { runCatching { OfflineLimits.prepareBundled(context) } }
@@ -133,11 +163,17 @@ private fun LimitChime() {
         if (!preview) return@LaunchedEffect
         previewEnded = false
         val gate = AlertGate()
-        demoReadings.forEachIndexed { index, sample ->
+        previews.forEachIndexed { index, sample ->
             previewStep = index
-            val shouldSound = gate.sample(sample.speed, sample.limit, margin, repeat, SystemClock.elapsedRealtime())
-            if (alerts && shouldSound && !settings && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
-                DriveService.previewSound(context)
+            val effectiveMargin = if (marginUsesPercent) AlertGate.marginForPercent(sample.limit, marginPercent) else margin
+            val target = AlertTarget.pick(sample.limit, null, previewFixed, effectiveMargin)
+            when (gate.decide(sample.speed, target?.speedKmh, if (target?.isPersonal == true) 0 else effectiveMargin,
+                soundPattern, alerts, SystemClock.elapsedRealtime())) {
+                AlertGate.Decision.CHIME -> if (!settings && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+                    DriveService.previewSound(context, personal = target?.isPersonal == true, maxClipMs = soundPattern.clipMs) else Unit
+                AlertGate.Decision.SILENCE -> DriveService.stopSoundPreview()
+                AlertGate.Decision.NONE -> Unit
+            }
             delay(1400)
         }
         previewEnded = true
@@ -149,7 +185,7 @@ private fun LimitChime() {
     val notePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     val locationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
-            DriveService.start(context)
+            startDrive()
         } else status = "Hace falta ubicación precisa para distinguir calles cercanas."
     }
     val selectMap = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -169,12 +205,16 @@ private fun LimitChime() {
     val selectSound = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null && !current.active) scope.launch {
             loading = true
-            val result = withContext(Dispatchers.IO) { runCatching { copyAudio(context, uri) } }
-            result.getOrNull()?.let { audio ->
-                prefs.edit().putString(DriveService.KEY_SOUND_URI, audio.toString()).apply()
+            val result = withContext(Dispatchers.IO) {
+                runCatching { copyAudio(context, uri) to readSoundName(context, uri) }
+            }
+            result.getOrNull()?.let { (audio, name) ->
+                prefs.edit().putString(DriveService.KEY_SOUND_URI, audio.toString())
+                    .putString(DriveService.KEY_SOUND_NAME, name).apply()
+                soundName = name
                 custom = true
             }
-            status = if (result.isSuccess) "Sonido importado al dispositivo." else "No pude importar el sonido (máximo 12 MB)."
+            status = if (result.isSuccess) "Sonido importado al dispositivo." else "No pude importar el audio. Comprueba el formato (máximo 12 MB)."
             loading = false
         }
     }
@@ -212,26 +252,61 @@ private fun LimitChime() {
                     }) {
                         Button(onClick = { selectMap.launch(arrayOf("*/*")) }, enabled = !current.active && !loading) { Text("Importar mapa") }
                     }
+                    TomTomSettings(context, current.active)
                     SettingLine("Aviso sonoro", if (custom) "Sonido personalizado" else "Sonido de serie") {
                         Switch(checked = alerts, onCheckedChange = {
                             alerts = it
                             prefs.edit().putBoolean(DriveService.KEY_SOUND_ENABLED, it).apply()
                         })
                     }
-                    Column(Modifier.fillMaxWidth()) {
-                        Text("Margen del aviso: +$margin km/h", fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
-                        Text("Con margen 0, suena al superar el límite.", color = Quiet)
-                        Slider(value = margin.toFloat(), onValueChange = { margin = it.roundToInt() },
-                            onValueChangeFinished = { prefs.edit().putInt(DriveService.KEY_ALERT_MARGIN, margin).apply() },
-                            valueRange = 0f..DriveService.MAX_ALERT_MARGIN.toFloat(), steps = DriveService.MAX_ALERT_MARGIN - 1, enabled = alerts,
-                            modifier = Modifier.semantics { contentDescription = "Margen del aviso" })
+                    if (current.active) {
+                        Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+                            Text("Ajustes de audio bloqueados durante el trayecto.", color = Quiet)
+                            OutlinedButton(onClick = { DriveService.stop(context) }) { Text("Finalizar para editar") }
+                        }
                     }
-                    SettingLine("Repetir aviso", if (repeat) "Cada ${DriveService.ALERT_REPEAT_SECONDS} s si sigues por encima" else "Una vez por exceso") {
-                        Switch(checked = repeat, enabled = alerts, onCheckedChange = {
-                            repeat = it
-                            prefs.edit().putBoolean(DriveService.KEY_ALERT_REPEAT, it).apply()
-                        })
+                    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                        val marginText = if (marginUsesPercent) "+$marginPercent %" else "+$margin km/h"
+                        Text("Margen del aviso: $marginText", fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(selected = !marginUsesPercent, enabled = !current.active,
+                                onClick = {
+                                    marginUsesPercent = false
+                                    prefs.edit().putBoolean(DriveService.KEY_ALERT_MARGIN_USES_PERCENT, false).apply()
+                                }, label = { Text("km/h") })
+                            FilterChip(selected = marginUsesPercent, enabled = !current.active,
+                                onClick = {
+                                    marginUsesPercent = true
+                                    prefs.edit().putBoolean(DriveService.KEY_ALERT_MARGIN_USES_PERCENT, true).apply()
+                                }, label = { Text("Porcentaje") })
+                        }
+                        if (marginUsesPercent) {
+                            val example = AlertGate.threshold(50, AlertGate.marginForPercent(50, marginPercent))
+                            Text("Con límite de 50 km/h, avisa desde $example km/h.", color = Quiet)
+                            Slider(value = marginPercent.toFloat(), onValueChange = { marginPercent = it.roundToInt() },
+                                onValueChangeFinished = { prefs.edit().putInt(DriveService.KEY_ALERT_MARGIN_PERCENT, marginPercent).apply() },
+                                valueRange = 0f..AlertGate.MAX_MARGIN_PERCENT.toFloat(), steps = AlertGate.MAX_MARGIN_PERCENT - 1,
+                                enabled = !current.active, modifier = Modifier.semantics { contentDescription = "Margen en porcentaje" })
+                        } else {
+                            Text("Con margen 0, suena al superar el límite.", color = Quiet)
+                            Slider(value = margin.toFloat(), onValueChange = { margin = it.roundToInt() },
+                                onValueChangeFinished = { prefs.edit().putInt(DriveService.KEY_ALERT_MARGIN, margin).apply() },
+                                valueRange = 0f..DriveService.MAX_ALERT_MARGIN.toFloat(), steps = DriveService.MAX_ALERT_MARGIN - 1,
+                                enabled = !current.active, modifier = Modifier.semantics { contentDescription = "Margen en kilómetros por hora" })
+                        }
                     }
+                    AlertSoundSettings(
+                        pattern = soundPattern, canEdit = !current.active && !loading, alertsEnabled = alerts,
+                        hasCustom = custom, customName = soundName,
+                        onChange = { soundPattern = it; DriveService.savePattern(prefs, it) },
+                        onImport = { selectSound.launch(arrayOf("audio/*")) },
+                        onRestore = {
+                            prefs.edit().remove(DriveService.KEY_SOUND_URI).remove(DriveService.KEY_SOUND_NAME).apply()
+                            soundName = null
+                            custom = false
+                        },
+                        onTestError = { status = "No se pudo probar el sonido." },
+                    )
                     SettingLine("Tope personal", "Solo si no se sabe el límite de la vía. Usa un sonido distinto.") {
                         Switch(checked = capEnabled, enabled = alerts, onCheckedChange = {
                             capEnabled = it
@@ -251,16 +326,6 @@ private fun LimitChime() {
                                 enabled = !current.active && !loading) { Text("Probar aviso personal") }
                         }
                     }
-                    TextButton(onClick = {
-                        if (!DriveService.previewSound(context)) status = "No se pudo probar el sonido."
-                    }, enabled = !current.active && !loading) { Text("Probar sonido") }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { selectSound.launch(arrayOf("audio/*")) }, enabled = !current.active && !loading) { Text("Elegir sonido") }
-                        if (custom) TextButton(onClick = {
-                            prefs.edit().remove(DriveService.KEY_SOUND_URI).apply()
-                            custom = false
-                        }, enabled = !current.active && !loading) { Text("Restaurar sonido") }
-                    }
                     if (current.overlayVisible) SettingLine("Tamaño y posición", "Ajusta el flotante con el vehículo parado.") {
                         Button(onClick = { DriveService.editOverlay(context) }) { Text("Colocar") }
                     }
@@ -270,15 +335,10 @@ private fun LimitChime() {
                     Spacer(Modifier.height(18.dp))
                     Text("Datos de mapas: © OpenStreetMap contributors (ODbL).\nopenstreetmap.org/copyright",
                         color = Quiet, modifier = Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodyMedium)
-                    TextButton(onClick = {
-                        previewStep = 0
-                        previewEnded = false
-                        preview = true
-                        settings = false
-                        status = null
-                    }, enabled = !current.active && !loading) { Text("Simular trayecto sin GPS") }
+                    TextButton(onClick = { startDemo() },
+                        enabled = !current.active && !loading) { Text("Simular trayecto sin GPS") }
                 } else {
-                    val reading = demoReadings[previewStep]
+                    val reading = previews[previewStep.coerceIn(0, previews.lastIndex)]
                     val speed = if (preview) reading.speed else current.speedKmh
                     val limit = if (preview) reading.limit else current.limitKmh
                     val exceeded = speed != null && limit != null && speed > limit
@@ -297,9 +357,11 @@ private fun LimitChime() {
                             Text(if (limit == null) "Límite sin confirmar" else "Límite", fontWeight = FontWeight.SemiBold, fontSize = 23.sp)
                             Text(when {
                                 preview -> reading.note
+                                limit != null && current.limitFromTomTom -> if (exceeded) "Por encima del límite · TomTom" else "TomTom · dato online"
                                 limit != null -> if (exceeded) "Por encima del límite" else "Dato del mapa"
+                                current.limitStatus != null -> current.limitStatus ?: ""
                                 !installed -> "No hay un mapa offline instalado"
-                                else -> current.limitStatus ?: "Esperando una vía confirmada"
+                                else -> "Esperando una vía confirmada"
                             }, color = if (exceeded) Alert else Quiet, fontSize = 16.sp)
                         }
                         if (limit != null) SpeedSign(limit) else Text("—", color = Quiet, fontSize = 32.sp, modifier = Modifier.padding(end = 16.dp))
@@ -307,13 +369,35 @@ private fun LimitChime() {
                     HorizontalDivider(color = Line)
                     Text(when {
                         preview && previewEnded -> "Simulación terminada."
+                        preview && previewFixed != null -> "Prueba de aviso fijo: $previewFixed km/h · sin GPS"
                         preview -> "Simulación. No usa tu ubicación."
                         !alerts -> "Sonido desactivado"
+                        current.fixedCapKmh != null -> "Aviso fijo a ${current.fixedCapKmh} km/h · No es el límite de la vía."
+                        !current.active -> "Elige cómo quieres recibir los avisos."
                         limit == null && current.personalCapKmh != null ->
                             "Tope personal: ${current.personalCapKmh} km/h · No es el límite de la vía."
                         limit == null -> "Sin aviso hasta confirmar el límite."
                         else -> "Aviso sonoro activo"
                     }, color = Quiet, modifier = Modifier.fillMaxWidth().padding(vertical = 17.dp))
+                    if (!preview && !current.active) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            FilterChip(selected = !fixedSelected, onClick = { fixedSelected = false },
+                                label = { Text("Mapa") }, modifier = Modifier.weight(1f))
+                            FilterChip(selected = fixedSelected, onClick = { fixedSelected = true },
+                                label = { Text("Aviso fijo") }, modifier = Modifier.weight(1f))
+                        }
+                        if (fixedSelected) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedButton(onClick = { fixedSpeed -= 5 }, enabled = fixedSpeed > AlertTarget.MIN_PERSONAL) { Text("−5") }
+                                Text("$fixedSpeed km/h", fontSize = 23.sp, fontWeight = FontWeight.SemiBold,
+                                    textAlign = TextAlign.Center, modifier = Modifier.weight(1f))
+                                OutlinedButton(onClick = { fixedSpeed += 5 }, enabled = fixedSpeed < AlertTarget.MAX_PERSONAL) { Text("+5") }
+                            }
+                            Text("Solo este trayecto. Funciona aunque falte el límite del mapa.", color = Quiet,
+                                modifier = Modifier.fillMaxWidth())
+                            TextButton(onClick = { startDemo(fixedSpeed) }) { Text("Probar aviso fijo sin GPS") }
+                        }
+                    }
                     Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         OutlinedButton(onClick = { if (preview) leaveDemo() else switchFloating() },
                             enabled = preview || current.active, modifier = Modifier.weight(1f).heightIn(min = 48.dp), shape = RoundedCornerShape(5.dp)) {
@@ -323,7 +407,7 @@ private fun LimitChime() {
                             status = null
                             if (preview) { previewRun++; previewEnded = false; return@Button }
                             if (current.active) DriveService.stop(context)
-                            else if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) DriveService.start(context)
+                            else if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) startDrive()
                             else locationPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
                         }, enabled = if (preview) previewEnded else !loading, modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                             shape = RoundedCornerShape(5.dp), colors = ButtonDefaults.buttonColors(containerColor = Control, contentColor = Phosphor)) {
@@ -402,6 +486,13 @@ private val digits = mapOf('0' to "012345",'1' to "12",'2' to "01643",'3' to "01
         Text(limit.toString(), color = Charcoal, fontSize = if (limit >= 100) 22.sp else 28.sp, fontWeight = FontWeight.SemiBold)
     }
 }
+private fun readSoundName(context: Context, uri: Uri): String? = runCatching {
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (!cursor.moveToFirst()) null else cursor.getString(0)?.map { if (it.isISOControl()) ' ' else it }
+            ?.joinToString("")?.trim()?.take(64)?.ifBlank { null }
+    }
+}.getOrNull()
+
 private fun copyAudio(context: Context, uri: Uri): Uri {
     val out = File.createTempFile("chime-", ".audio", context.filesDir)
     try {
@@ -418,6 +509,13 @@ private fun copyAudio(context: Context, uri: Uri): Uri {
                 require(total > 0)
             }
         } ?: error("No se pudo abrir")
+        val extractor = android.media.MediaExtractor()
+        try {
+            extractor.setDataSource(out.absolutePath)
+            require((0 until extractor.trackCount).any { i ->
+                extractor.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+            }) { "El fichero no contiene audio compatible." }
+        } finally { extractor.release() }
         val audio = File(context.filesDir, "chime.audio")
         java.nio.file.Files.move(out.toPath(), audio.toPath(),
             java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
