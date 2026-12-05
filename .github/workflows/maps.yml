@@ -1,0 +1,38 @@
+name: Generar paquete OSM
+on:
+  schedule:
+    - cron: '35 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      extract:
+        description: 'Ruta pública de Geofabrik, p. ej. europe/andorra-latest.osm.pbf'
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  map:
+    if: github.event_name == 'workflow_dispatch' || vars.OSM_EXTRACT != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'osmium==4.3.2'
+      - name: Descargar extracto público y generar SQLite
+        env:
+          EXTRACT: ${{ inputs.extract || vars.OSM_EXTRACT }}
+        run: |
+          set -euo pipefail
+          [[ "$EXTRACT" =~ ^[a-z0-9-]+(/[a-z0-9-]+)*/[a-z0-9-]+-latest\.osm\.pbf$ ]] || exit 2
+          mkdir -p output
+          curl --fail --retry 2 --max-time 300 --max-filesize 536870912 "https://download.geofabrik.de/$EXTRACT" -o source.osm.pbf
+          python tools/build_offline.py source.osm.pbf output/LimitChime.sqlite
+          test "$(stat -c %s output/LimitChime.sqlite)" -le 536870912
+          printf 'Datos: © OpenStreetMap contributors (ODbL)\nhttps://www.openstreetmap.org/copyright\nFuente: https://download.geofabrik.de/%s\nEmpaquetado UTC: %s\n' "$EXTRACT" "$(date -u +%FT%TZ)" > output/FUENTE.txt
+          ( cd output && sha256sum LimitChime.sqlite > SHA256SUMS )
+      - uses: actions/upload-artifact@v6
+        with:
+          name: LimitChime-mapa
+          path: output/
