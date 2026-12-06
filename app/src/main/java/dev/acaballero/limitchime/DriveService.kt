@@ -42,6 +42,8 @@ data class DriveState(
     val personalCapKmh: Int? = null,
     val fixedCapKmh: Int? = null,
     val limitFromTomTom: Boolean = false,
+    val alertThresholdKmh: Int? = null,
+    val alertAudioStatus: String? = null,
 )
 
 class DriveService : Service() {
@@ -183,8 +185,14 @@ class DriveService : Service() {
     private var previousTarget: AlertTarget? = null
     private val alertSound by lazy { SoundCue(applicationContext) }
     private var readingValidUntil = 0L
+    private var gpsValidUntil = 0L
+    private val onlineExpired = Runnable { expireOnlineReading() }
     private val repeatAlert = Runnable { repeatAlertIfValid() }
     private val alertPrefs = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == OverlayPrefs.APPEARANCE) {
+            val window = overlay
+            if (window != null && !window.refreshPreferences()) revokeOverlay()
+        }
         if (key == KEY_SOUND_ENABLED || key == KEY_SOUND_URI || key == KEY_ALERT_MARGIN ||
             key == KEY_ALERT_MARGIN_PERCENT || key == KEY_ALERT_MARGIN_USES_PERCENT ||
             key == KEY_PERSONAL_CAP_ENABLED || key == KEY_PERSONAL_CAP_KMH || key == KEY_ALERT_MODE ||
@@ -216,7 +224,7 @@ class DriveService : Service() {
             }.getOrElse { null to "Mapa offline no disponible" }
             val provider = onlineLimits
             val online = if (offlineLimit == null && onlineSettings.enabled) {
-                provider?.lookup(location)
+                provider?.lookup(location, matcher?.unambiguousSegment)
             } else {
                 provider?.clear()
                 null
@@ -227,10 +235,20 @@ class DriveService : Service() {
                 if (remaining <= 0) { clearReading("Buscando señal GPS…"); return@post }
                 main.removeCallbacks(stale)
                 main.postDelayed(stale, remaining)
-                readingValidUntil = location.elapsedRealtimeNanos / 1_000_000L + STALE_MS
+                val now = SystemClock.elapsedRealtime()
+                gpsValidUntil = location.elapsedRealtimeNanos / 1_000_000L + STALE_MS
                 val usableOnline = online.takeIf { onlineSettings.enabled }
-                val limit = offlineLimit ?: usableOnline?.limit
-                val limitStatus = if (limit == null) usableOnline?.status?.label ?: offlineStatus else null
+                val onlineLimit = usableOnline?.limit?.takeIf { (usableOnline.expiresAtMs ?: 0) > now }
+                val limit = offlineLimit ?: onlineLimit
+                main.removeCallbacks(onlineExpired)
+                readingValidUntil = if (offlineLimit == null && onlineLimit != null) {
+                    val expires = usableOnline?.expiresAtMs ?: now
+                    if (expires < gpsValidUntil) main.postDelayed(onlineExpired, (expires - now).coerceAtLeast(1))
+                    minOf(expires, gpsValidUntil)
+                } else gpsValidUntil
+                val limitStatus = if (limit == null) usableOnline?.status?.let {
+                    if (it == TomTomStatus.OK) TomTomStatus.NO_MATCH.label else it.label
+                } ?: offlineStatus else null
                 display(mutable.value.copy(speedKmh = speed, limitKmh = limit, limitStatus = limitStatus,
                     limitFromTomTom = offlineLimit == null && limit != null,
                     personalCapKmh = if (limit == null && speed != null && prefs.getBoolean(KEY_SOUND_ENABLED, true))
@@ -283,12 +301,33 @@ class DriveService : Service() {
         } catch (_: RuntimeException) { fail("No se pudo iniciar la ubicación GPS.") }
     }
     private fun fail(message: String) { terminationMessage = message; mutable.value = DriveState(message = message); stopSelf() }
-    private fun display(value: DriveState) { mutable.value = value; overlay?.render(value) }
+    private fun display(value: DriveState) {
+        mutable.value = value
+        if (overlay?.render(value) == false) revokeOverlay()
+    }
+
+    private fun revokeOverlay() {
+        overlay?.close()
+        overlay = null
+        mutable.value = mutable.value.copy(overlayVisible = false, overlayEditing = false,
+            message = "Se perdió el acceso al flotante.")
+    }
+    private fun expireOnlineReading() {
+        val state = mutable.value
+        if (!running || !state.limitFromTomTom) return
+        readingValidUntil = gpsValidUntil
+        display(state.copy(limitKmh = null, limitFromTomTom = false, limitStatus = "TomTom · esperando un límite vigente",
+            personalCapKmh = currentPersonalCap()))
+        evaluateSound(state.speedKmh, null)
+    }
+
     private fun clearReading(message: String) {
         readingValidUntil = 0
+        gpsValidUntil = 0
+        main.removeCallbacks(onlineExpired)
         main.removeCallbacks(stale)
         onlineLimits?.clear()
-        display(mutable.value.copy(speedKmh = null, limitKmh = null, limitStatus = null, limitFromTomTom = false, personalCapKmh = null, message = message))
+        display(mutable.value.copy(speedKmh = null, limitKmh = null, limitStatus = null, limitFromTomTom = false, personalCapKmh = null, alertThresholdKmh = null, alertAudioStatus = null, message = message))
         evaluateSound(null, null)
     }
     private fun window(show: Boolean, edit: Boolean) {
@@ -316,8 +355,13 @@ class DriveService : Service() {
         }
         val margin = if (target?.isPersonal == true) 0 else currentMargin(limit)
         val pattern = loadPattern(prefs)
-        when (alertGate.decide(speed, target?.speedKmh, margin, pattern,
-            prefs.getBoolean(KEY_SOUND_ENABLED, true), now)) {
+        val enabled = prefs.getBoolean(KEY_SOUND_ENABLED, true)
+        val threshold = target?.speedKmh?.takeIf { enabled }?.let { AlertGate.threshold(it, margin) }
+        val state = mutable.value
+        if (state.alertThresholdKmh != threshold || (speed == null || threshold == null || speed < threshold) && state.alertAudioStatus != null)
+            display(state.copy(alertThresholdKmh = threshold,
+                alertAudioStatus = state.alertAudioStatus.takeIf { speed != null && threshold != null && speed >= threshold }))
+        when (alertGate.decide(speed, target?.speedKmh, margin, pattern, enabled, now)) {
             AlertGate.Decision.SILENCE -> alertSound.stop()
             AlertGate.Decision.NONE -> Unit
             AlertGate.Decision.CHIME -> playAlert(target, pattern)
@@ -341,8 +385,19 @@ class DriveService : Service() {
     }
 
     private fun playAlert(target: AlertTarget?, pattern: AlertPattern) {
-        if (target?.isPersonal == true) alertSound.playPersonal { alertValid(target) }
-        else alertSound.play(prefs.getString(KEY_SOUND_URI, null), pattern.clipMs) { alertValid(target) }
+        if (!alertValid(target)) return
+        val media = getSystemService(AudioManager::class.java)
+        val muted = media.getStreamVolume(AudioManager.STREAM_MUSIC) == 0 ||
+            media.isStreamMute(AudioManager.STREAM_MUSIC)
+        val started = if (target?.isPersonal == true) alertSound.playPersonal { alertValid(target) }
+            else alertSound.play(prefs.getString(KEY_SOUND_URI, null), pattern.clipMs) { alertValid(target) }
+        val explanation = when {
+            muted -> "Volumen multimedia silenciado"
+            !started -> "Android no pudo iniciar el aviso sonoro"
+            else -> null
+        }
+        if (mutable.value.alertAudioStatus != explanation)
+            display(mutable.value.copy(alertAudioStatus = explanation))
     }
 
     private fun currentMargin(limit: Int?) =
@@ -393,9 +448,12 @@ private class SoundCue(private val context: Context, private val active: (Boolea
     private var player: MediaPlayer? = null
     private var tone: ToneGenerator? = null
     private val release = Runnable { stop() }
+    private var decodeTimeout: Runnable? = null
 
     fun stop() {
         main.removeCallbacks(release)
+        decodeTimeout?.let(main::removeCallbacks)
+        decodeTimeout = null
         val oldPlayer = player
         val oldTone = tone
         player = null
@@ -418,7 +476,12 @@ private class SoundCue(private val context: Context, private val active: (Boolea
             fresh.setOnPreparedListener {
                 if (player === fresh) {
                     if (allowed()) {
-                        runCatching { fresh.start() }.onFailure { stop(); beep() }
+                        runCatching {
+                            fresh.start()
+                            decodeTimeout?.let(main::removeCallbacks)
+                            decodeTimeout = null
+                            main.postDelayed(release, maxClipMs.coerceIn(400L, AlertPattern.MAX_CLIP_MS))
+                        }.onFailure { stop(); if (allowed()) beep() }
                     } else stop()
                 }
             }
@@ -430,9 +493,16 @@ private class SoundCue(private val context: Context, private val active: (Boolea
                 }
                 true
             }
+            val timeout = Runnable {
+                if (player === fresh) {
+                    stop()
+                    if (allowed()) beep()
+                }
+            }
+            decodeTimeout = timeout
             fresh.prepareAsync()
             active(true)
-            main.postDelayed(release, maxClipMs.coerceIn(400L, AlertPattern.MAX_CLIP_MS))
+            main.postDelayed(timeout, minOf(700L, maxClipMs * 2 / 3).coerceAtLeast(150L))
             true
         } catch (_: Exception) {
             stop()
@@ -446,7 +516,7 @@ private class SoundCue(private val context: Context, private val active: (Boolea
     }
 
     private fun beep(kind: Int = ToneGenerator.TONE_PROP_BEEP2, duration: Int = 345): Boolean {
-        val buzzer = runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 55) }.getOrNull() ?: return false
+        val buzzer = runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 85) }.getOrNull() ?: return false
         tone = buzzer
         val started = runCatching { buzzer.startTone(kind, duration) }.getOrDefault(false)
         if (started) { active(true); main.postDelayed(release, 500L) } else stop()

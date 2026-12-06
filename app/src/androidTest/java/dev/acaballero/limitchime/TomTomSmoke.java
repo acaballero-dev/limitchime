@@ -48,7 +48,39 @@ final class TomTomSmoke {
         JSONObject body = new JSONObject(wire.body(points));
         check(url.startsWith("https://api.tomtom.com/snapToRoads/1?") && !url.contains("&points=") &&
             !url.contains("&headings=") && body.getJSONArray("points").length() == 3, "request shape");
-        return "PASS: correct routeIndex; mixed, inaccurate, private, advisory, wrong units and invalid projections rejected; TLS POST and error status";
+        verifyRefresh();
+        return "PASS: TLS and parsing guards; continuous simulated refresh at 38–60 km/h, new segment and turn invalidate";
+    }
+
+    static void verifyRefresh() {
+        for (int speed : new int[]{38,44,48,50,55,60}) {
+            double mps = speed / 3.6;
+            OnlineLimitWindow known = new OnlineLimitWindow(30, new TomFix(0,0,90,0,4L));
+            TomFix pending = null;
+            long replyAt = 0, last = 0, first = -1;
+            for (int sec=0; sec<=30; sec++) {
+                long t = sec * 1000L;
+                TomFix point = new TomFix(sec*mps/111195.,0,90,t,4L);
+                if (pending!=null && t>=replyAt) {
+                    known = new OnlineLimitWindow(30,pending);
+                    pending=null;
+                }
+                check(known.expiresAt(point,t)!=null, "online limit gap at "+speed+" km/h at second "+sec);
+                if (pending==null && TomTomRefresh.INSTANCE.due(last,t,known,point,mps)) {
+                    check(t-last>=TomTomPrefs.MIN_INTERVAL_MS,"local interval exceeded");
+                    if (first<0) first=t;
+                    pending=point; last=t; replyAt=t+2_000;
+                }
+            }
+            if (speed==50) check(first==7_000,"expected request before the 10s gap");
+        }
+        check(!TomTomRefresh.INSTANCE.due(0L, 4000, null,
+            new TomFix(0,0,90,4000,4L), 12),"too early retry with no verified limit");
+        check(!TomTomRefresh.INSTANCE.due(0L, 11999, null,
+            new TomFix(0,0,90,11999,4L),12),"normal no-match throttle broken");
+        OnlineLimitWindow known = new OnlineLimitWindow(30,new TomFix(0,0,90,0,4L));
+        check(known.expiresAt(new TomFix(.0002,0,90,2000,5L),2000)==null,"new segment kept old limit");
+        check(known.expiresAt(new TomFix(.0002,0,0,2000,4L),2000)==null,"turn kept old limit");
     }
 
     private static JSONObject fixture(List<TomFix> input) throws Exception {

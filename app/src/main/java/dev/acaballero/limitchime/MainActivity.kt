@@ -108,6 +108,7 @@ private fun LimitChime() {
     val current by DriveService.state.collectAsStateWithLifecycle()
     val prefs = remember { context.getSharedPreferences(DriveService.PREFS, Context.MODE_PRIVATE) }
     var settings by remember { mutableStateOf(false) }
+    var overlaySettings by rememberSaveable { mutableStateOf(false) }
     var preview by remember { mutableStateOf(false) }
     var previewStep by remember { mutableIntStateOf(0) }
     var previewRun by remember { mutableIntStateOf(0) }
@@ -230,7 +231,11 @@ private fun LimitChime() {
         }
     }
     fun leaveDemo() { preview = false; DriveService.stopSoundPreview() }
-    BackHandler(settings || preview) { if (settings) settings = false else leaveDemo(); status = null }
+    BackHandler(settings || preview) {
+        if (settings && overlaySettings) overlaySettings = false
+        else if (settings) settings = false else leaveDemo()
+        status = null
+    }
     Surface(modifier = Modifier.fillMaxSize(), color = Charcoal) {
         Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
             Column(
@@ -239,11 +244,20 @@ private fun LimitChime() {
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (settings) "Ajustes" else "LimitChime", fontSize = 25.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { if (!settings && preview) leaveDemo(); settings = !settings; status = null }) { Text(if (settings) "Volver" else "Ajustes", fontSize = 16.sp) }
+                    Text(if (settings && overlaySettings) "Flotante" else if (settings) "Ajustes" else "LimitChime", fontSize = 25.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    TextButton(onClick = {
+                        if (settings && overlaySettings) overlaySettings = false
+                        else { if (!settings && preview) leaveDemo(); settings = !settings }
+                        status = null
+                    }) { Text(if (settings) "Volver" else "Ajustes", fontSize = 16.sp) }
                 }
                 HorizontalDivider(color = Line)
-                if (settings) {
+                if (settings && overlaySettings) {
+                    OverlaySettings(current) { DriveService.editOverlay(context) }
+                } else if (settings) {
+                    SettingLine("Flotante", "Diseño, medidas y vista previa antes de abrirlo.") {
+                        Button(onClick = { overlaySettings = true }) { Text("Personalizar flotante") }
+                    }
                     SettingLine("Mapa sin conexión", when {
                         loading && !installed -> "Preparando el mapa…"
                         bundled -> "Mapa de prueba incluido"
@@ -326,9 +340,6 @@ private fun LimitChime() {
                                 enabled = !current.active && !loading) { Text("Probar aviso personal") }
                         }
                     }
-                    if (current.overlayVisible) SettingLine("Tamaño y posición", "Ajusta el flotante con el vehículo parado.") {
-                        Button(onClick = { DriveService.editOverlay(context) }) { Text("Colocar") }
-                    }
                     if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                         TextButton(onClick = { notePermission.launch(Manifest.permission.POST_NOTIFICATIONS) }) { Text("Permitir notificación de trayecto") }
                     }
@@ -377,6 +388,8 @@ private fun LimitChime() {
                         limit == null && current.personalCapKmh != null ->
                             "Tope personal: ${current.personalCapKmh} km/h · No es el límite de la vía."
                         limit == null -> "Sin aviso hasta confirmar el límite."
+                        current.alertAudioStatus != null -> current.alertAudioStatus ?: ""
+                        current.alertThresholdKmh != null -> "Aviso desde ${current.alertThresholdKmh} km/h"
                         else -> "Aviso sonoro activo"
                     }, color = Quiet, modifier = Modifier.fillMaxWidth().padding(vertical = 17.dp))
                     if (!preview && !current.active) {

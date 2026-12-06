@@ -23,10 +23,15 @@ class OfflineLimits(context: Context) : Closeable {
     private var previousAt = 0L
     private var previousFix = 0L
 
-    private data class Candidate(val speed: Int?, val distance: Double, val road: Long)
+    private data class Candidate(val speed: Int?, val distance: Double, val road: Long, val segment: Long)
+    /** In-memory only. A nearby parallel way, weak GPS, or a junction cannot extend an online reading. */
+    @get:JvmName("getUnambiguousSegment")
+    internal var unambiguousSegment: Long? = null
+        private set
 
     @Synchronized
     fun lookup(location: Location): Int? {
+        unambiguousSegment = null
         val now = SystemClock.elapsedRealtimeNanos()
         val age = now - location.elapsedRealtimeNanos
         val lat = location.latitude
@@ -108,7 +113,7 @@ class OfflineLimits(context: Context) : Closeable {
                         direction != 1 && bError <= 43 -> b
                         else -> continue
                     }
-                    candidates.add(Candidate(speed, distance, cursor.getLong(1)))
+                    candidates.add(Candidate(speed, distance, cursor.getLong(1), cursor.getLong(0)))
                 }
             }
             val winner = candidates.minByOrNull { it.distance } ?: return clear("No hay una vía fiable cerca")
@@ -116,6 +121,10 @@ class OfflineLimits(context: Context) : Closeable {
                 return clear("No hay una vía fiable cerca")
             if (candidates.any { it.distance <= winner.distance + max(7.0, location.accuracy * 0.9) &&
                     it.speed != winner.speed }) return clear("Vías cercanas con límites distintos o desconocidos")
+            if (bearing != null && location.accuracy <= 10f && winner.distance <= 8.0 &&
+                candidates.none { it.segment != winner.segment && it.distance <= winner.distance + 8.0 }) {
+                unambiguousSegment = winner.segment
+            }
             if (winner.speed == null) return clear("La vía no tiene un límite confirmado en el mapa")
             val old = previous
             val continuity = location.elapsedRealtimeNanos > previousFix && now - previousAt <= 5_000_000_000L && old != null && old.road == winner.road && old.speed == winner.speed

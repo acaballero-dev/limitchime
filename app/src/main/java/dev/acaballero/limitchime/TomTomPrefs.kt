@@ -69,7 +69,7 @@ internal class TomTomPrefs(context: Context) {
     }
     companion object {
         const val ENABLED = "gps_consent"
-        const val MIN_INTERVAL_MS = 12_000L
+        const val MIN_INTERVAL_MS = 5_000L
         const val DAILY_CAP = 300
         const val MONTHLY_CAP = 2_000
         private const val ALIAS = "limitchime.tomtom.aes.v1"

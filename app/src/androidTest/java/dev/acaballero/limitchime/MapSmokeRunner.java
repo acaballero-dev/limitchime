@@ -71,6 +71,8 @@ public class MapSmokeRunner extends Instrumentation {
             }
             result.putString("tomtomMock", TomTomSmoke.run());
             result.putString("audio", SoundSmokeChecks.run(c));
+            result.putString("movingRoute", MovingRouteSmoke.run(c,root));
+            result.putString("overlay", OverlaySmoke.run(c));
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError error) {
             result.putString("error", error.toString());

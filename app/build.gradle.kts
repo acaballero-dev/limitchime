@@ -11,8 +11,8 @@ android {
         minSdk = 26
         targetSdk = 36
         testInstrumentationRunner = "dev.acaballero.limitchime.MapSmokeRunner"
-        versionCode = 6
-        versionName = "0.3.2"
+        versionCode = 9
+        versionName = "0.4.1"
     }
     // Optional private pack supplied outside the checkout; normal builds include no map.
     providers.gradleProperty("limitChimePrivateAssets").orNull?.let {

@@ -23,7 +23,7 @@ internal enum class TomTomStatus(val label: String) {
     NETWORK("TomTom · sin conexión o servicio no disponible"), INVALID("TomTom · respuesta no válida"),
 }
 internal data class TomTomReading(val limit: Int?, val status: TomTomStatus, val expiresAtMs: Long? = null)
-internal data class TomFix(val lon: Double, val lat: Double, val heading: Double, val atMs: Long = 0)
+internal data class TomFix @JvmOverloads constructor(val lon: Double, val lat: Double, val heading: Double, val atMs: Long = 0, val segment: Long? = null)
 internal data class TomReply(val status: TomTomStatus, val json: JSONObject? = null)
 
 internal object TomTomWire {
@@ -140,6 +140,48 @@ internal object TomTomWire {
     }
 }
 
+/**
+ * A matched result remains usable near its anchor. Outside that small radius it may
+ * last until the next refresh only on the same unique, short OSM map segment.
+ * Any turn, ambiguous map match, or change of segment invalidates that extension.
+ */
+internal data class OnlineLimitWindow(val speed: Int, val anchor: TomFix) {
+    fun expiresAt(fix: TomFix, nowMs: Long): Long? {
+        val age = nowMs - anchor.atMs
+        if (age < 0 || TomTomWire.headingGap(fix.heading, anchor.heading) > 20) return null
+        val distance = TomTomWire.distance(fix.lon, fix.lat, anchor.lon, anchor.lat)
+        if ((anchor.segment != null || fix.segment != null) && anchor.segment != fix.segment) return null
+        if (distance <= 23 && age < 5_000) return anchor.atMs + 5_000
+        return (anchor.atMs + 13_500).takeIf {
+            anchor.segment != null && anchor.segment == fix.segment &&
+                age < 13_500 && distance <= 125 && TomTomWire.headingGap(fix.heading, anchor.heading) <= 14
+        }
+    }
+
+    /** Predict when moving away from this anchor will invalidate the current result. */
+    fun remainingForRefresh(fix: TomFix, nowMs: Long, speedMps: Double): Long? {
+        if (expiresAt(fix, nowMs) == null || !speedMps.isFinite() || speedMps <= 0.0) return null
+        val extended = anchor.segment != null && anchor.segment == fix.segment &&
+            TomTomWire.headingGap(fix.heading, anchor.heading) <= 14
+        val distance = TomTomWire.distance(fix.lon, fix.lat, anchor.lon, anchor.lat)
+        val rangeLeft = (if (extended) 125.0 else 23.0) - distance
+        val timeLeft = anchor.atMs + (if (extended) 13_500L else 5_000L) - nowMs
+        return minOf(timeLeft, (rangeLeft.coerceAtLeast(0.0) / speedMps * 1_000.0).toLong())
+    }
+}
+
+internal object TomTomRefresh {
+    private const val FALLBACK_INTERVAL_MS = 12_000L
+    private const val RESPONSE_HEADROOM_MS = 2_700L
+    fun due(lastQuery: Long?, nowMs: Long, confirmed: OnlineLimitWindow?, fix: TomFix, speedMps: Double): Boolean {
+        val elapsed = lastQuery?.let { nowMs - it } ?: return true
+        if (elapsed < TomTomPrefs.MIN_INTERVAL_MS) return false
+        if (elapsed >= FALLBACK_INTERVAL_MS) return true
+        val remaining = confirmed?.remainingForRefresh(fix, nowMs, speedMps) ?: return false
+        return remaining <= RESPONSE_HEADROOM_MS
+    }
+}
+
 internal class TomTomProvider(context: Context) : Closeable {
     private val config = TomTomPrefs(context)
     private val samples = ArrayDeque<TomFix>(4)
@@ -151,10 +193,9 @@ internal class TomTomProvider(context: Context) : Closeable {
     private var pending = false
     private var activeConnection: HttpsURLConnection? = null
     private var status = TomTomStatus.WAITING
-    private var allowNextMs = 0L
+    private var lastQueryMs: Long? = null
     private var pauseMs = 0L
-    private data class Recent(val speed: Int, val anchor: TomFix)
-    private var recent: Recent? = null
+    private var recent: OnlineLimitWindow? = null
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == TomTomPrefs.ENABLED || key == "ciphertext") {
@@ -167,7 +208,7 @@ internal class TomTomProvider(context: Context) : Closeable {
     init { config.preferences.registerOnSharedPreferenceChangeListener(prefListener) }
 
     @Synchronized
-    fun lookup(location: Location): TomTomReading {
+    fun lookup(location: Location, unambiguousSegment: Long? = null): TomTomReading {
         if (closed || !config.enabled) {
             clear()
             return TomTomReading(null, TomTomStatus.OFF)
@@ -182,7 +223,7 @@ internal class TomTomProvider(context: Context) : Closeable {
             clear()
             return TomTomReading(null, TomTomStatus.WAITING)
         }
-        val p = TomFix(location.longitude, location.latitude, location.bearing.toDouble(), at)
+        val p = TomFix(location.longitude, location.latitude, location.bearing.toDouble(), at, unambiguousSegment)
         val old = samples.peekLast()
         if (old != null && (at - old.atMs > 6_000 || TomTomWire.headingGap(p.heading, old.heading) > 36 ||
             TomTomWire.distance(p.lon,p.lat,old.lon,old.lat) > 105)) clear()
@@ -193,16 +234,16 @@ internal class TomTomProvider(context: Context) : Closeable {
             while (samples.size > 3 || (samples.peekFirst()?.let { at-it.atMs > 12_000 } == true)) samples.removeFirst()
         }
         val known = recent
-        val value = known?.takeIf { now-it.anchor.atMs in 0..5_000 &&
-            TomTomWire.distance(p.lon,p.lat,it.anchor.lon,it.anchor.lat) <= 23 &&
-            TomTomWire.headingGap(p.heading,it.anchor.heading) <= 20 }?.speed
+        val expiresAt = known?.expiresAt(p, now)
+        val value = known?.speed.takeIf { expiresAt != null }
         if (value == null) recent = null
-        if (!pending && now >= allowNextMs && now >= pauseMs && samples.size == 3 &&
-            samples.peekLast()?.atMs == at && (samples.peekFirst()?.let { at-it.atMs } ?: 0L) >= 1_600) {
+        if (!pending && now >= pauseMs && samples.size == 3 &&
+            samples.peekLast()?.atMs == at && (samples.peekFirst()?.let { at-it.atMs } ?: 0L) >= 1_600 &&
+            TomTomRefresh.due(lastQueryMs, now, recent, p, location.speed.toDouble())) {
             pending = true
             val ticket = generation
             val input = samples.toList()
-            allowNextMs = now + TomTomPrefs.MIN_INTERVAL_MS
+            lastQueryMs = now
             executor.execute { submit(ticket, input) }
         }
         val ui = when {
@@ -211,7 +252,7 @@ internal class TomTomProvider(context: Context) : Closeable {
             status == TomTomStatus.OK -> TomTomStatus.NO_MATCH
             else -> status
         }
-        return TomTomReading(value, ui, if (value != null) known?.anchor?.atMs?.plus(5_000) else null)
+        return TomTomReading(value, ui, expiresAt)
     }
 
     private fun submit(ticket: Long, input: List<TomFix>) {
@@ -242,10 +283,11 @@ internal class TomTomProvider(context: Context) : Closeable {
             }
             val latest = samples.peekLast()
             val anchor = input.last()
-            if (limit != null && latest != null && now - anchor.atMs in 0..5_000 &&
-                TomTomWire.distance(latest.lon, latest.lat, anchor.lon, anchor.lat) <= 23 &&
-                TomTomWire.headingGap(latest.heading, anchor.heading) <= 20) {
-                recent = Recent(limit,anchor)
+            if (limit != null && latest != null && now - anchor.atMs in 0..5_000) {
+                val match = OnlineLimitWindow(limit, anchor)
+                if (match.expiresAt(latest, now) != null) recent = match
+            } else if (status == TomTomStatus.NO_MATCH) {
+                recent = null
             }
         }
     }
