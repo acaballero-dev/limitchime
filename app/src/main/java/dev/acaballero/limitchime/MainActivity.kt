@@ -3,10 +3,14 @@ package dev.acaballero.limitchime
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.View
+import android.view.WindowInsets
 import android.provider.Settings
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
@@ -29,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -90,6 +95,25 @@ class MainActivity : ComponentActivity() {
             ) { LimitChime() }
         }
     }
+
+    internal fun applyScreenMode(fullScreen: Boolean, orientation: String) {
+        requestedOrientation = if (!fullScreen) ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        else if (orientation == "landscape") ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let { controller ->
+                if (fullScreen) {
+                    controller.systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                } else controller.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = if (fullScreen) {
+                View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            } else View.SYSTEM_UI_FLAG_VISIBLE
+        }
+    }
 }
 
 private data class DemoReading(val speed: Int, val limit: Int?, val note: String)
@@ -104,11 +128,14 @@ private val demoReadings = listOf(
 @Composable
 private fun LimitChime() {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val current by DriveService.state.collectAsStateWithLifecycle()
     val prefs = remember { context.getSharedPreferences(DriveService.PREFS, Context.MODE_PRIVATE) }
-    var settings by remember { mutableStateOf(false) }
+    var settings by rememberSaveable { mutableStateOf(false) }
     var overlaySettings by rememberSaveable { mutableStateOf(false) }
+    var fullScreen by remember { mutableStateOf(prefs.getBoolean("fullscreen_enabled", false)) }
+    var screenOrientation by remember { mutableStateOf(prefs.getString("fullscreen_orientation", "portrait") ?: "portrait") }
     var preview by remember { mutableStateOf(false) }
     var previewStep by remember { mutableIntStateOf(0) }
     var previewRun by remember { mutableIntStateOf(0) }
@@ -127,6 +154,8 @@ private fun LimitChime() {
     var personalCap by remember { mutableIntStateOf(prefs.getInt(DriveService.KEY_PERSONAL_CAP_KMH,
         AlertTarget.DEFAULT_PERSONAL).coerceIn(AlertTarget.MIN_PERSONAL, AlertTarget.MAX_PERSONAL)) }
     var alerts by remember { mutableStateOf(prefs.getBoolean(DriveService.KEY_SOUND_ENABLED, true)) }
+    var logsEnabled by remember { mutableStateOf(DiagnosticLog.enabled(context)) }
+    var logsAvailable by remember { mutableStateOf(DiagnosticLog.hasLogs(context)) }
     var fixedSpeed by rememberSaveable { mutableIntStateOf(prefs.getInt(DriveService.KEY_LAST_FIXED_CAP, 30)
         .coerceIn(AlertTarget.MIN_PERSONAL, AlertTarget.MAX_PERSONAL)) }
     val previews = remember(previewFixed) {
@@ -149,6 +178,14 @@ private fun LimitChime() {
         preview = true
         settings = false
         status = null
+    }
+    fun setFullScreen(enabled: Boolean) {
+        fullScreen = enabled
+        prefs.edit().putBoolean("fullscreen_enabled", enabled).apply()
+    }
+    fun setOrientation(value: String) {
+        screenOrientation = value
+        prefs.edit().putString("fullscreen_orientation", value).apply()
     }
     var custom by remember { mutableStateOf(prefs.getString(DriveService.KEY_SOUND_URI, null) != null) }
     var soundName by remember { mutableStateOf(prefs.getString(DriveService.KEY_SOUND_NAME, null)) }
@@ -219,6 +256,19 @@ private fun LimitChime() {
             loading = false
         }
     }
+    val saveLogs = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) scope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching {
+                val output = context.contentResolver.openOutputStream(uri) ?: error("No se pudo crear el archivo")
+                DiagnosticLog.export(context, output)
+            } }
+            status = if (result.isSuccess) "Logs exportados." else "No se pudieron guardar los logs."
+            logsAvailable = DiagnosticLog.hasLogs(context)
+        }
+    }
+    LaunchedEffect(fullScreen, screenOrientation) {
+        (context as? MainActivity)?.applyScreenMode(fullScreen, screenOrientation)
+    }
     fun switchFloating() {
         status = null
         if (!current.active) { status = "Inicia un trayecto antes de activar el flotante.";return }
@@ -236,6 +286,7 @@ private fun LimitChime() {
         else if (settings) settings = false else leaveDemo()
         status = null
     }
+    BackHandler(fullScreen && !settings && !preview) { setFullScreen(false) }
     Surface(modifier = Modifier.fillMaxSize(), color = Charcoal) {
         Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
             Column(
@@ -245,6 +296,7 @@ private fun LimitChime() {
             ) {
                 Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(if (settings && overlaySettings) "Flotante" else if (settings) "Ajustes" else "LimitChime", fontSize = 25.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { setFullScreen(!fullScreen) }) { Text(if (fullScreen) "Salir" else "Pantalla") }
                     TextButton(onClick = {
                         if (settings && overlaySettings) overlaySettings = false
                         else { if (!settings && preview) leaveDemo(); settings = !settings }
@@ -255,6 +307,17 @@ private fun LimitChime() {
                 if (settings && overlaySettings) {
                     OverlaySettings(current) { DriveService.editOverlay(context) }
                 } else if (settings) {
+                    SettingLine("Pantalla completa", if (fullScreen) "Vista inmersiva activada." else "Oculta las barras del sistema y fija la orientación.") {
+                        Switch(checked = fullScreen, onCheckedChange = ::setFullScreen)
+                    }
+                    SettingLine("Orientación", if (screenOrientation == "landscape") "Horizontal" else "Vertical") {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            FilterChip(selected = screenOrientation == "portrait", onClick = { setOrientation("portrait") },
+                                label = { Text("Vertical") })
+                            FilterChip(selected = screenOrientation == "landscape", onClick = { setOrientation("landscape") },
+                                label = { Text("Horizontal") })
+                        }
+                    }
                     SettingLine("Flotante", "Diseño, medidas y vista previa antes de abrirlo.") {
                         Button(onClick = { overlaySettings = true }) { Text("Personalizar flotante") }
                     }
@@ -267,6 +330,19 @@ private fun LimitChime() {
                         Button(onClick = { selectMap.launch(arrayOf("*/*")) }, enabled = !current.active && !loading) { Text("Importar mapa") }
                     }
                     TomTomSettings(context, current.active)
+                    SettingLine("Logs de diagnóstico", if (logsEnabled) "Guardando en este teléfono." else "Desactivados.") {
+                        Switch(checked = logsEnabled, onCheckedChange = {
+                            logsEnabled = it
+                            DiagnosticLog.setEnabled(context, it)
+                            logsAvailable = logsAvailable || it
+                        })
+                    }
+                    Text("Registran velocidad, límites, precisión GPS, consultas y avisos. No guardan coordenadas ni la clave de TomTom.",
+                        color = Quiet, modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp))
+                    OutlinedButton(onClick = { saveLogs.launch("limitchime-logs.txt") },
+                        enabled = logsAvailable || logsEnabled, modifier = Modifier.fillMaxWidth()) {
+                        Text("Exportar logs")
+                    }
                     SettingLine("Aviso sonoro", if (custom) "Sonido personalizado" else "Sonido de serie") {
                         Switch(checked = alerts, onCheckedChange = {
                             alerts = it
@@ -360,7 +436,7 @@ private fun LimitChime() {
                             fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                     if (current.active || preview) Spacer(Modifier.height(20.dp))
-                    SpeedReadout(speed)
+                    SpeedReadout(speed, compact = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
                     Spacer(Modifier.height(22.dp))
                     HorizontalDivider(color = Line)
                     Row(Modifier.fillMaxWidth().heightIn(min = 88.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -460,13 +536,16 @@ private val segments = listOf(
 private val digits = mapOf('0' to "012345",'1' to "12",'2' to "01643",'3' to "01236",'4' to "5612",
     '5' to "05623",'6' to "056234",'7' to "012",'8' to "0123456",'9' to "012356", '–' to "6")
 
-@Composable private fun SpeedReadout(value: Int?) {
-    Column(Modifier.fillMaxWidth().heightIn(min = 186.dp).background(Bezel, RoundedCornerShape(4.dp)).border(1.dp, Line, RoundedCornerShape(4.dp)).padding(9.dp)) {
+@Composable private fun SpeedReadout(value: Int?, compact: Boolean = false) {
+    val cardMinHeight = if (compact) 136.dp else 186.dp
+    val digitMinHeight = if (compact) 86.dp else 122.dp
+    val digitHeight = if (compact) 104.dp else 174.dp
+    Column(Modifier.fillMaxWidth().heightIn(min = cardMinHeight).background(Bezel, RoundedCornerShape(4.dp)).border(1.dp, Line, RoundedCornerShape(4.dp)).padding(9.dp)) {
         Column(Modifier.fillMaxWidth().background(Panel).padding(horizontal = 12.dp, vertical = 10.dp)) {
             Text("VELOCIDAD", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp, color = Quiet)
             val chars = value?.toString() ?: "––"
             Canvas(
-                Modifier.fillMaxWidth().heightIn(min = 122.dp).height(174.dp).semantics {
+                Modifier.fillMaxWidth().heightIn(min = digitMinHeight).height(digitHeight).semantics {
                     contentDescription = if (value == null) "Velocidad sin lectura" else "$value kilómetros por hora"
                 }
             ) {

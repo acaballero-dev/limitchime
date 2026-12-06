@@ -25,13 +25,13 @@ class OfflineLimits(context: Context) : Closeable {
 
     private data class Candidate(val speed: Int?, val distance: Double, val road: Long, val segment: Long)
     /** In-memory only. A nearby parallel way, weak GPS, or a junction cannot extend an online reading. */
-    @get:JvmName("getUnambiguousSegment")
-    internal var unambiguousSegment: Long? = null
+    @get:JvmName("getUnambiguousRoad")
+    internal var unambiguousRoad: Long? = null
         private set
 
     @Synchronized
     fun lookup(location: Location): Int? {
-        unambiguousSegment = null
+        unambiguousRoad = null
         val now = SystemClock.elapsedRealtimeNanos()
         val age = now - location.elapsedRealtimeNanos
         val lat = location.latitude
@@ -123,7 +123,11 @@ class OfflineLimits(context: Context) : Closeable {
                     it.speed != winner.speed }) return clear("Vías cercanas con límites distintos o desconocidos")
             if (bearing != null && location.accuracy <= 10f && winner.distance <= 8.0 &&
                 candidates.none { it.segment != winner.segment && it.distance <= winner.distance + 8.0 }) {
-                unambiguousSegment = winner.segment
+                // Use the OSM way id, not the id of this one vertex-to-vertex
+                // geometry piece. A single road is normally split into many
+                // pieces, and treating each piece as a new road expires TomTom
+                // readings at every OSM node.
+                unambiguousRoad = winner.road
             }
             if (winner.speed == null) return clear("La vía no tiene un límite confirmado en el mapa")
             val old = previous
@@ -165,7 +169,7 @@ class OfflineLimits(context: Context) : Closeable {
         private fun tile(value: Double): Int = floor(value / TILE_SIZE).toInt()
         private const val BUNDLED_ASSET = "limitchime-offline.sqlite"
         private fun imported(context: Context) = File(context.noBackupFilesDir, "limitchime-map.sqlite")
-        private fun bundled(context: Context) = File(context.noBackupFilesDir, "limitchime-bundled-v2.sqlite")
+        private fun bundled(context: Context) = File(context.noBackupFilesDir, "limitchime-bundled-v3.sqlite")
         private fun pack(context: Context) = imported(context).takeIf { it.isFile } ?: bundled(context)
         fun isInstalled(context: Context): Boolean = pack(context).isFile
         fun isUsingBundled(context: Context): Boolean = !imported(context).isFile && bundled(context).isFile

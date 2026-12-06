@@ -11,12 +11,12 @@ android {
         minSdk = 26
         targetSdk = 36
         testInstrumentationRunner = "dev.acaballero.limitchime.MapSmokeRunner"
-        versionCode = 9
-        versionName = "0.4.1"
+        versionCode = 10
+        versionName = "0.4.2"
     }
     // Optional private pack supplied outside the checkout; normal builds include no map.
-    providers.gradleProperty("limitChimePrivateAssets").orNull?.let {
-        sourceSets.getByName("main").assets.srcDir(file(it))
+    providers.gradleProperty("limitChimePrivateAssets").orNull?.let { privateAssetsPath ->
+        sourceSets.getByName("main").assets.srcDir(rootProject.file(privateAssetsPath))
     }
     buildFeatures { compose = true }
     compileOptions {

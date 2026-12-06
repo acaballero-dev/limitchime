@@ -22,8 +22,14 @@ internal enum class TomTomStatus(val label: String) {
     QUOTA("TomTom · cuota del proveedor agotada"), BUDGET("TomTom · tope local de consultas alcanzado"),
     NETWORK("TomTom · sin conexión o servicio no disponible"), INVALID("TomTom · respuesta no válida"),
 }
-internal data class TomTomReading(val limit: Int?, val status: TomTomStatus, val expiresAtMs: Long? = null)
-internal data class TomFix @JvmOverloads constructor(val lon: Double, val lat: Double, val heading: Double, val atMs: Long = 0, val segment: Long? = null)
+internal data class TomTomReading(
+    val limit: Int?, val status: TomTomStatus, val expiresAtMs: Long? = null,
+    val confirmedSpeedsKmh: List<Int?> = emptyList(),
+)
+internal data class TomFix @JvmOverloads constructor(
+    val lon: Double, val lat: Double, val heading: Double, val atMs: Long = 0,
+    val road: Long? = null, val speedKmh: Int? = null,
+)
 internal data class TomReply(val status: TomTomStatus, val json: JSONObject? = null)
 
 internal object TomTomWire {
@@ -145,15 +151,17 @@ internal object TomTomWire {
  * last until the next refresh only on the same unique, short OSM map segment.
  * Any turn, ambiguous map match, or change of segment invalidates that extension.
  */
-internal data class OnlineLimitWindow(val speed: Int, val anchor: TomFix) {
+internal data class OnlineLimitWindow @JvmOverloads constructor(
+    val speed: Int, val anchor: TomFix, val confirmedSpeedsKmh: List<Int?> = emptyList(),
+) {
     fun expiresAt(fix: TomFix, nowMs: Long): Long? {
         val age = nowMs - anchor.atMs
         if (age < 0 || TomTomWire.headingGap(fix.heading, anchor.heading) > 20) return null
         val distance = TomTomWire.distance(fix.lon, fix.lat, anchor.lon, anchor.lat)
-        if ((anchor.segment != null || fix.segment != null) && anchor.segment != fix.segment) return null
+        if ((anchor.road != null || fix.road != null) && anchor.road != fix.road) return null
         if (distance <= 23 && age < 5_000) return anchor.atMs + 5_000
         return (anchor.atMs + 13_500).takeIf {
-            anchor.segment != null && anchor.segment == fix.segment &&
+            anchor.road != null && anchor.road == fix.road &&
                 age < 13_500 && distance <= 125 && TomTomWire.headingGap(fix.heading, anchor.heading) <= 14
         }
     }
@@ -161,7 +169,7 @@ internal data class OnlineLimitWindow(val speed: Int, val anchor: TomFix) {
     /** Predict when moving away from this anchor will invalidate the current result. */
     fun remainingForRefresh(fix: TomFix, nowMs: Long, speedMps: Double): Long? {
         if (expiresAt(fix, nowMs) == null || !speedMps.isFinite() || speedMps <= 0.0) return null
-        val extended = anchor.segment != null && anchor.segment == fix.segment &&
+        val extended = anchor.road != null && anchor.road == fix.road &&
             TomTomWire.headingGap(fix.heading, anchor.heading) <= 14
         val distance = TomTomWire.distance(fix.lon, fix.lat, anchor.lon, anchor.lat)
         val rangeLeft = (if (extended) 125.0 else 23.0) - distance
@@ -183,7 +191,8 @@ internal object TomTomRefresh {
 }
 
 internal class TomTomProvider(context: Context) : Closeable {
-    private val config = TomTomPrefs(context)
+    private val appContext = context.applicationContext
+    private val config = TomTomPrefs(appContext)
     private val samples = ArrayDeque<TomFix>(4)
     private val executor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "limitchime-tomtom").apply { isDaemon = true }
@@ -194,6 +203,7 @@ internal class TomTomProvider(context: Context) : Closeable {
     private var activeConnection: HttpsURLConnection? = null
     private var status = TomTomStatus.WAITING
     private var lastQueryMs: Long? = null
+    private var freshConfirmedSpeeds: List<Int?> = emptyList()
     private var pauseMs = 0L
     private var recent: OnlineLimitWindow? = null
 
@@ -208,7 +218,7 @@ internal class TomTomProvider(context: Context) : Closeable {
     init { config.preferences.registerOnSharedPreferenceChangeListener(prefListener) }
 
     @Synchronized
-    fun lookup(location: Location, unambiguousSegment: Long? = null): TomTomReading {
+    fun lookup(location: Location, unambiguousRoad: Long? = null): TomTomReading {
         if (closed || !config.enabled) {
             clear()
             return TomTomReading(null, TomTomStatus.OFF)
@@ -223,10 +233,13 @@ internal class TomTomProvider(context: Context) : Closeable {
             clear()
             return TomTomReading(null, TomTomStatus.WAITING)
         }
-        val p = TomFix(location.longitude, location.latitude, location.bearing.toDouble(), at, unambiguousSegment)
+        val speedIsReliable = !location.hasSpeedAccuracy() || location.speedAccuracyMetersPerSecond in 0f..3f
+        val speedKmh = (location.speed * 3.6f).takeIf { speedIsReliable && it.isFinite() && it <= 400f }?.roundToInt()
+        val p = TomFix(location.longitude, location.latitude, location.bearing.toDouble(), at, unambiguousRoad, speedKmh)
         val old = samples.peekLast()
         if (old != null && (at - old.atMs > 6_000 || TomTomWire.headingGap(p.heading, old.heading) > 36 ||
-            TomTomWire.distance(p.lon,p.lat,old.lon,old.lat) > 105)) clear()
+            TomTomWire.distance(p.lon,p.lat,old.lon,old.lat) > 105 ||
+            (old.road != p.road && (old.road != null || p.road != null)))) clear()
         val previous = samples.peekLast()
         if (previous == null || at > previous.atMs &&
             TomTomWire.distance(p.lon,p.lat,previous.lon,previous.lat) >= 5) {
@@ -244,6 +257,7 @@ internal class TomTomProvider(context: Context) : Closeable {
             val ticket = generation
             val input = samples.toList()
             lastQueryMs = now
+            DiagnosticLog.record(appContext, "tomtom.request_queued points=${input.size}")
             executor.execute { submit(ticket, input) }
         }
         val ui = when {
@@ -252,12 +266,17 @@ internal class TomTomProvider(context: Context) : Closeable {
             status == TomTomStatus.OK -> TomTomStatus.NO_MATCH
             else -> status
         }
-        return TomTomReading(value, ui, expiresAt)
+        val confirmedSpeeds = if (value != null) freshConfirmedSpeeds.also { freshConfirmedSpeeds = emptyList() }
+            else emptyList()
+        if (value == null) freshConfirmedSpeeds = emptyList()
+        return TomTomReading(value, ui, expiresAt, confirmedSpeeds)
     }
 
     private fun submit(ticket: Long, input: List<TomFix>) {
         fun valid() = synchronized(this) { !closed && generation == ticket && config.enabled }
         if (!valid()) return
+        val requestStartedAt = SystemClock.elapsedRealtime()
+        DiagnosticLog.record(appContext, "tomtom.request_started points=${input.size}")
         val key = config.readKey()
         val reply = if (key == null) TomReply(TomTomStatus.NO_KEY) else {
             val throttle = config.claimRequest()
@@ -284,11 +303,19 @@ internal class TomTomProvider(context: Context) : Closeable {
             val latest = samples.peekLast()
             val anchor = input.last()
             if (limit != null && latest != null && now - anchor.atMs in 0..5_000) {
-                val match = OnlineLimitWindow(limit, anchor)
-                if (match.expiresAt(latest, now) != null) recent = match
+                val match = OnlineLimitWindow(limit, anchor, input.map { it.speedKmh })
+                if (match.expiresAt(latest, now) != null) {
+                    recent = match
+                    freshConfirmedSpeeds = match.confirmedSpeedsKmh
+                }
             } else if (status == TomTomStatus.NO_MATCH) {
                 recent = null
+                freshConfirmedSpeeds = emptyList()
             }
+            DiagnosticLog.record(appContext,
+                "tomtom.response status=$status matched=${limit != null} duration_ms=${now - requestStartedAt}" +
+                    " evidence_samples=${if (limit != null) input.count { it.speedKmh != null } else 0}" +
+                    " reading_retained=${recent != null}")
         }
     }
 
@@ -300,6 +327,7 @@ internal class TomTomProvider(context: Context) : Closeable {
         activeConnection = null
         samples.clear()
         recent = null
+        freshConfirmedSpeeds = emptyList()
         pending = false
     }
 

@@ -224,7 +224,7 @@ class DriveService : Service() {
             }.getOrElse { null to "Mapa offline no disponible" }
             val provider = onlineLimits
             val online = if (offlineLimit == null && onlineSettings.enabled) {
-                provider?.lookup(location, matcher?.unambiguousSegment)
+                provider?.lookup(location, matcher?.unambiguousRoad)
             } else {
                 provider?.clear()
                 null
@@ -254,8 +254,19 @@ class DriveService : Service() {
                     personalCapKmh = if (limit == null && speed != null && prefs.getBoolean(KEY_SOUND_ENABLED, true))
                         currentPersonalCap() else null,
                     message = if (speed == null) "Velocidad GPS sin confirmar" else null))
+                val evidence = if (offlineLimit == null && onlineLimit != null)
+                    usableOnline?.confirmedSpeedsKmh.orEmpty() else emptyList()
+                DiagnosticLog.record(applicationContext,
+                    "gps age_ms=${(SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000L}" +
+                        " accuracy_m=${location.accuracy}" +
+                        " speed_kmh=${speed ?: "unknown"}" +
+                        " offline_limit=${offlineLimit ?: "unknown"}" +
+                        " online_status=${usableOnline?.status?.name ?: "not_requested"}" +
+                        " online_limit=${onlineLimit ?: "unknown"}" +
+                        " online_expires_in_ms=${usableOnline?.expiresAtMs?.minus(now) ?: "unknown"}" +
+                        " confirmed_speeds_kmh=${evidence.joinToString(",") { it?.toString() ?: "unknown" }}")
                 if (speed != null && speed > 3 && mutable.value.overlayEditing) window(true, false)
-                evaluateSound(speed, limit)
+                evaluateSound(speed, limit, evidence)
             }
         }
         override fun onProviderEnabled(provider: String) { main.post { if (running) clearReading("Buscando señal GPS…") } }
@@ -298,6 +309,7 @@ class DriveService : Service() {
             prefs.registerOnSharedPreferenceChangeListener(alertPrefs)
             val hasGps = locations.isProviderEnabled(LocationManager.GPS_PROVIDER)
             display(DriveState(active = true, fixedCapKmh = fixedCap, message = if (hasGps) "Buscando señal GPS…" else "Activa la ubicación del teléfono"))
+            DiagnosticLog.record(applicationContext, "trip.started fixed_cap_kmh=${fixedCap ?: "none"}")
         } catch (_: RuntimeException) { fail("No se pudo iniciar la ubicación GPS.") }
     }
     private fun fail(message: String) { terminationMessage = message; mutable.value = DriveState(message = message); stopSelf() }
@@ -345,7 +357,7 @@ class DriveService : Service() {
         if (prefs.getBoolean(KEY_PERSONAL_CAP_ENABLED, false)) prefs.getInt(KEY_PERSONAL_CAP_KMH,
             AlertTarget.DEFAULT_PERSONAL).coerceIn(AlertTarget.MIN_PERSONAL, AlertTarget.MAX_PERSONAL) else null
 
-    private fun evaluateSound(speed: Int?, limit: Int?) {
+    private fun evaluateSound(speed: Int?, limit: Int?, confirmedSpeedsKmh: List<Int?> = emptyList()) {
         val target = AlertTarget.pick(limit, currentPersonalCap(), state.value.fixedCapKmh, currentMargin(limit))
         val now = SystemClock.elapsedRealtime()
         if (previousTarget != target) {
@@ -361,7 +373,21 @@ class DriveService : Service() {
         if (state.alertThresholdKmh != threshold || (speed == null || threshold == null || speed < threshold) && state.alertAudioStatus != null)
             display(state.copy(alertThresholdKmh = threshold,
                 alertAudioStatus = state.alertAudioStatus.takeIf { speed != null && threshold != null && speed >= threshold }))
-        when (alertGate.decide(speed, target?.speedKmh, margin, pattern, enabled, now)) {
+        val thresholdForTarget = target?.speedKmh?.let {
+            AlertGate.threshold(it, if (target.isPersonal) 0 else margin)
+        }
+        val lastConfirmedSpeeds = confirmedSpeedsKmh.takeLast(2)
+        val priorSamplesAbove = thresholdForTarget != null && lastConfirmedSpeeds.size == 2 &&
+            lastConfirmedSpeeds.all { it != null && it >= thresholdForTarget }
+        val decision = if (priorSamplesAbove) {
+            alertGate.decideConfirmed(speed, target?.speedKmh, margin, pattern, enabled, now, true)
+        } else {
+            alertGate.decide(speed, target?.speedKmh, margin, pattern, enabled, now)
+        }
+        DiagnosticLog.record(applicationContext,
+            "alert speed_kmh=${speed ?: "unknown"} target_kmh=${target?.speedKmh ?: "unknown"}" +
+                " threshold_kmh=${threshold ?: "unknown"} enabled=$enabled prior_samples_above=$priorSamplesAbove decision=$decision")
+        when (decision) {
             AlertGate.Decision.SILENCE -> alertSound.stop()
             AlertGate.Decision.NONE -> Unit
             AlertGate.Decision.CHIME -> playAlert(target, pattern)
@@ -398,6 +424,8 @@ class DriveService : Service() {
         }
         if (mutable.value.alertAudioStatus != explanation)
             display(mutable.value.copy(alertAudioStatus = explanation))
+        DiagnosticLog.record(applicationContext,
+            "alert.play personal=${target?.isPersonal == true} started=$started muted=$muted")
     }
 
     private fun currentMargin(limit: Int?) =
@@ -436,6 +464,7 @@ class DriveService : Service() {
         overlay?.close(); overlay = null
         prefs.unregisterOnSharedPreferenceChangeListener(alertPrefs)
         alertSound.stop()
+        DiagnosticLog.record(applicationContext, "trip.stopped")
         mutable.value = DriveState(message = terminationMessage)
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()

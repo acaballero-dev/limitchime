@@ -57,6 +57,17 @@ internal class AlertGate {
         decide(speed, limit, margin, AlertPattern.legacy(repeat), enabled, nowMs)
 
     fun decide(speed: Int?, limit: Int?, margin: Int, pattern: AlertPattern, enabled: Boolean, nowMs: Long): Decision {
+        return decideInternal(speed, limit, margin, pattern, enabled, nowMs, preconfirmedAbove = false)
+    }
+
+    /** A provider may pre-confirm that the last two GPS samples exceeded its matched limit. */
+    fun decideConfirmed(speed: Int?, limit: Int?, margin: Int, pattern: AlertPattern,
+                        enabled: Boolean, nowMs: Long, priorSamplesAbove: Boolean): Decision {
+        return decideInternal(speed, limit, margin, pattern, enabled, nowMs, preconfirmedAbove = priorSamplesAbove)
+    }
+
+    private fun decideInternal(speed: Int?, limit: Int?, margin: Int, pattern: AlertPattern,
+                               enabled: Boolean, nowMs: Long, preconfirmedAbove: Boolean): Decision {
         if (!enabled || speed == null || limit == null || limit <= 0) {
             clearEpisode()
             return Decision.SILENCE
@@ -74,15 +85,23 @@ internal class AlertGate {
             if (speed <= maxOf(limit, minimum - 3)) played = 0
             return Decision.SILENCE
         }
-        val elapsed = lastSampleMs?.let { nowMs - it }
-        when {
-            elapsed == null || elapsed < 0L || elapsed > 6_000L -> {
-                aboveCount = 1
-                lastSampleMs = nowMs
-            }
-            elapsed >= 350L -> {
-                aboveCount = (aboveCount + 1).coerceAtMost(2)
-                lastSampleMs = nowMs
+        if (preconfirmedAbove) {
+            // TomTom only reports one limit after matching three recent GPS points.
+            // If two of those points already exceeded this threshold, use that evidence
+            // instead of waiting for two more fixes after the online response arrives.
+            aboveCount = 2
+            lastSampleMs = nowMs
+        } else {
+            val elapsed = lastSampleMs?.let { nowMs - it }
+            when {
+                elapsed == null || elapsed < 0L || elapsed > 6_000L -> {
+                    aboveCount = 1
+                    lastSampleMs = nowMs
+                }
+                elapsed >= 350L -> {
+                    aboveCount = (aboveCount + 1).coerceAtMost(2)
+                    lastSampleMs = nowMs
+                }
             }
         }
         // Keep a short cooldown even across GPS loss and limit changes. Single mode
