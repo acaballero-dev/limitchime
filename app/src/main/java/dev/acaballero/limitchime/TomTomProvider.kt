@@ -148,8 +148,8 @@ internal object TomTomWire {
 
 /**
  * A matched result remains usable near its anchor. Outside that small radius it may
- * last until the next refresh only on the same unique, short OSM map segment.
- * Any turn, ambiguous map match, or change of segment invalidates that extension.
+ * last until the next refresh only on the same unique OSM road.
+ * Any turn, ambiguous map match, or change of road invalidates that extension.
  */
 internal data class OnlineLimitWindow @JvmOverloads constructor(
     val speed: Int, val anchor: TomFix, val confirmedSpeedsKmh: List<Int?> = emptyList(),

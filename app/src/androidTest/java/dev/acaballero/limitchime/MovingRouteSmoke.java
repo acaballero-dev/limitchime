@@ -25,8 +25,8 @@ public final class MovingRouteSmoke {
             db.execSQL("CREATE TABLE segments(id INTEGER PRIMARY KEY,road INTEGER,ax REAL,ay REAL,bx REAL,by REAL,f INTEGER,b INTEGER,direction INTEGER)");
             db.execSQL("CREATE TABLE tiles(x INTEGER,y INTEGER,segment INTEGER)");
             db.execSQL("CREATE INDEX tiles_by_position ON tiles(x,y,segment)");
-            db.execSQL("INSERT INTO segments VALUES (10,1,0,0,.00050,0,30,30,0),(20,2,.00050,0,.00160,0,NULL,NULL,0)");
-            db.execSQL("INSERT INTO tiles VALUES (0,0,10),(0,0,20)");
+            db.execSQL("INSERT INTO segments VALUES (10,1,0,0,.00050,0,30,30,0),(20,2,.00050,0,.0010,0,NULL,NULL,0),(21,2,.0010,0,.00160,0,NULL,NULL,0)");
+            db.execSQL("INSERT INTO tiles VALUES (0,0,10),(0,0,20),(0,0,21)");
         }
         try (FileInputStream in = new FileInputStream(file)) { OfflineLimits.Companion.install(context,in); }
         AlertGate gate = new AlertGate();
@@ -47,10 +47,10 @@ public final class MovingRouteSmoke {
                 if (i > 0) SystemClock.sleep(950);
                 point.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
                 Integer limit = osm.lookup(point);
-                Long segment = osm.getUnambiguousSegment();
-                TomFix fix = new TomFix(point.getLongitude(), 0, 90, time, segment);
+                Long road = osm.getUnambiguousRoad();
+                TomFix fix = new TomFix(point.getLongitude(), 0, 90, time, road);
                 if (i==6) {
-                    check(limit == null && Long.valueOf(20).equals(segment),"online sample not on missing-limit segment");
+                    check(limit == null && Long.valueOf(2).equals(road),"online sample not on missing-limit road");
                     serviceReply = new OnlineLimitWindow(40, fix);
                 }
                 if (limit == null && serviceReply != null && serviceReply.expiresAt(fix,time)!=null)
@@ -63,11 +63,11 @@ public final class MovingRouteSmoke {
             }
         }
         double lon = 145/111195.0;
-        check(serviceReply.expiresAt(new TomFix(lon,0,90,13000,20L),13000)!=null,"same segment failed beyond the old five-second window");
-        check(serviceReply.expiresAt(new TomFix(lon,0,90,13000,21L),13000)==null,"kept online reading on different segment");
-        check(serviceReply.expiresAt(new TomFix(lon,0,0,13000,20L),13000)==null,"kept online reading after a turn");
-        check(serviceReply.expiresAt(new TomFix(lon,0,90,19500,20L),19500)==null,"kept expired reading");
-        return "PASS: moving 12-fix route; OSM and simulated TomTom warn; slowing, turn and expiry checked";
+        check(serviceReply.expiresAt(new TomFix(lon,0,90,13000,2L),13000)!=null,"same OSM road failed beyond the old five-second window");
+        check(serviceReply.expiresAt(new TomFix(lon,0,90,13000,3L),13000)==null,"kept online reading on different OSM road");
+        check(serviceReply.expiresAt(new TomFix(lon,0,0,13000,2L),13000)==null,"kept online reading after a turn");
+        check(serviceReply.expiresAt(new TomFix(lon,0,90,19500,2L),19500)==null,"kept expired reading");
+        return "PASS: moving 12-fix route; OSM and simulated TomTom warn; same-road geometry, slowing, turn and expiry checked";
     }
     private static void check(boolean ok,String message) { if (!ok) throw new AssertionError(message); }
 }
